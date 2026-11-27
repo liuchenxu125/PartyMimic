@@ -16,8 +16,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 ON = argparse.BooleanOptionalAction
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--robot", type=str, default="g1mj", help="robot package under partymimic/ (g1mj, rp1, g1)")
-parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
+parser.add_argument("--robot", type=str, default="g1mj", help="robot package under partymimic/ (g1mj, rp1, g1, casbot02)")
+parser.add_argument("--motion_dir", "--motion", help="reference clip, motion directory or packed library")
+parser.add_argument("--motion_device", choices=("cuda", "cpu"), default="cuda",
+                    help="physical storage of the reference motion library (simulation and learning stay on CUDA)")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None, help="last.pt of a run to continue")
@@ -191,6 +193,8 @@ parser.add_argument("--terrain_soft", type=float, default=0.0,
                     help="edge width (m) of the boxes in the height scan (sigmoid edges: gradients of the scan in x, y "
                          "and heading through the world model); 0: hard edges. Contacts and rewards use the hard boxes")
 args = parser.parse_args()
+if args.motion_device == "cpu" and args.pipeline:
+    parser.error("CPU motion storage requires a single GPU; --pipeline makes a device copy of the library")
 if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
 if args.kp_aux is None:
@@ -207,7 +211,7 @@ from partymimic.dr import XiLayout
 from partymimic.env import PHYSICS_DT, TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
-from partymimic.motion import CONTROL_DT, MotionLib
+from partymimic.motion import CONTROL_DT, MotionLib, ankle_indices
 import partymimic.networks as networks
 import partymimic.rotations as rotations
 from partymimic.networks import Critic, Policy, WorldModel, check_pruned, policy_kwargs
@@ -236,11 +240,17 @@ if args.wrist_payload > 0:
                                                               payload_p0=args.payload_p0))
 J = robot.num_joints
 kin = Kinematics(robot, dev)
-if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.motion_dir, "terrain.json")):
-    from partymimic.terrain_infer import build as build_terrain
+if args.terrain:
+    source = args.motion_dir or robot.motion_dir
+    directory = os.path.dirname(source) if os.path.isfile(source) else source
+    if not os.path.exists(os.path.join(directory, "terrain.json")):
+        if os.path.isfile(source):
+            parser.error("--terrain with a single motion requires terrain.json beside it; use a motion directory for terrain inference")
+        from partymimic.terrain_infer import build as build_terrain
 
-    print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+        print("terrain_infer:", json.dumps(build_terrain(directory, args.robot)), flush=True)
+motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev,
+                            storage_device="cpu" if args.motion_device == "cpu" else None)
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
 if args.terrain:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
@@ -412,11 +422,9 @@ def _wm_rollout(s, a, a_prev, xi):
     return tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))  # (B, k, ...)
 
 
-_FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
-FEET = [robot.tracked_bodies.index(b) for b in _FEET] if all(b in robot.tracked_bodies for b in _FEET) else []
-mdp.feet = FEET
-assert args.contact_reward == 0 or FEET, "--contact_reward needs foot bodies (g1)"
-motion.set_ref_contact(FEET)
+if args.contact_reward > 0:
+    mdp.feet = ankle_indices(robot.tracked_bodies)
+    motion.set_ref_contact(mdp.feet)
 
 
 def _wm_err(S_hat, s1, mask):
@@ -963,7 +971,8 @@ def collect_graphed_step():
         # mjlab writes simulator arrays on Warp's stream and launches Warp's own step graph, neither of which may enter a
         # torch capture: write on the capture stream, launch the step's kernels (Warp's capture_while solver loop becomes a
         # conditional node of this graph)
-        setitem, env.sim.use_cuda_graph = TorchArray.__setitem__, False
+        setitem, use_sim_graphs = TorchArray.__setitem__, env.sim.use_cuda_graph
+        env.sim.use_cuda_graph = False
         TorchArray.__setitem__ = lambda self, idx, value: self._tensor.__setitem__(idx, value)
         try:
             with torch.cuda.graph(CG["graph"], capture_error_mode="thread_local"):
@@ -975,8 +984,13 @@ def collect_graphed_step():
                     finally:
                         CG["wp_graph"] = wp.capture_end(stream=ws)  # keep: it holds the captured kernels' modules
         finally:
-            TorchArray.__setitem__, env.sim.use_cuda_graph = setitem, True
+            TorchArray.__setitem__, env.sim.use_cuda_graph = setitem, use_sim_graphs
         torch.cuda.synchronize()
+        if args.motion_device == "cpu":
+            # Collection now owns the step, forward and reset kernels. Drop mjlab's unused warmup graphs.
+            env.sim.use_cuda_graph = False
+            env.sim.create_graph()
+            torch.cuda.empty_cache()
         print(f"cuda_graph: captured one collection step in {time.time() - t0:.1f} s", flush=True)
         CG["graph"].replay()  # the capture itself does not run the step
         out = CG["out"]
@@ -1201,7 +1215,7 @@ if args.pipeline:
     PIPE.sync_actor(args.warmup_steps)
 log_path = os.path.join(args.log_dir, "train_log.csv")
 log_f = open(log_path, "a")
-if start_it == 0:
+if start_it == 0 or log_f.tell() == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
                 ",pi_lr,pi_mult,nonfinite" + (",wm_skip,v_skip" if args.wm_guard > 0 or args.v_guard > 0 else "")
                 + (",v_sat" if args.v_clip > 0 else "")
@@ -1290,6 +1304,10 @@ for it in range(start_it, args.iterations):
                 (vl,) = critic_fit_g()
             else:
                 pl, vl, ir, gn, surv = policy_update_g()
+                if args.motion_device == "cpu" and policy_update_g.graph is None:
+                    # Warp's next collector launch cannot reclaim PyTorch's cached eager-policy workspace.
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
         if pi_avg is not None and int(pi_avg.n_averaged) == n_avg0:
             pi_avg.n_averaged += 1  # ema_update (and a graph replay) does not advance the host-side counter
         agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)

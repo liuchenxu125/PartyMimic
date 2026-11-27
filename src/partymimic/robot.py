@@ -20,6 +20,7 @@ from .sensing import SensingCfg
 
 # (root position (T,3), root quaternion wxyz (T,4), joint positions (T,J) in joint_names order, fps)
 MotionArrays = tuple[np.ndarray, np.ndarray, np.ndarray, float]
+DEFAULT_CONTACT_HEIGHT = 0.045  # upstream G1 and RP1 ankle-height midpoint (m)
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,12 @@ class RobotSpec:
     """MuJoCo-Warp constraint / contact capacity per world."""
     mirror_sign: tuple[float, ...] | None = None
     """Sign of each joint under the left-right mirror (joint_names order); None: flip roll and yaw joints (G1 axes)."""
+    mirror_joint_names: tuple[str, ...] | None = None
+    """Left-right partner for each joint in joint_names order. By default swap left_ and right_."""
+    flat_foot_height: float = 0.033
+    """Height of the tracked ankle link origin above the sole when the foot is flat (m)."""
+    contact_height: float = DEFAULT_CONTACT_HEIGHT
+    """Ankle height at the midpoint of the simulated foot-contact reward (m)."""
 
     @property
     def num_joints(self) -> int:

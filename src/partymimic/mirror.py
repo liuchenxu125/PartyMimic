@@ -19,8 +19,10 @@ class Mirror:
     def __init__(self, robot: RobotSpec, xi_slices: dict, device: str):
         names = list(robot.joint_names)
         perm, sign = [], []
-        for n in names:
-            partner = n.replace("left_", "@").replace("right_", "left_").replace("@", "right_")
+        partners = robot.mirror_joint_names or tuple(
+            n.replace("left_", "@").replace("right_", "left_").replace("@", "right_") for n in names
+        )
+        for n, partner in zip(names, partners, strict=True):
             perm.append(names.index(partner))
             sign.append(-1.0 if any(f"_{t}_" in n for t in _FLIP_TYPES) else 1.0)
         self.perm = torch.tensor(perm, device=device)

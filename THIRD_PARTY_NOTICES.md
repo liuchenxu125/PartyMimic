@@ -60,6 +60,11 @@ SOFTWARE.
 
 ## Dependencies and data
 
+The CASBOT02 training MJCF, meshes and motor parameters in `assets/casbot02` come from the user's
+SuperMimic-Reproduced checkout. Its asset history credits the ScaleTrack robot description and
+ProtoMotions control configuration. The supplied license texts are included in
+`assets/casbot02/SUPERMIMIC_LICENSE.txt` and `assets/casbot02/PROTOMOTIONS_LICENSE.txt`.
+
 The Python dependencies (mjlab, MuJoCo, MuJoCo Warp, NVIDIA Warp, PyTorch, matplotlib, Pillow) are installed from
 their own distributions under their own licenses (Apache-2.0, BSD-3-Clause and others) and are not redistributed here.
 The Unitree G1 description (BSD-3-Clause) is downloaded by `tools/download_data.sh`.

@@ -33,8 +33,12 @@ def clip_features(m) -> torch.Tensor:
     z, gz = m.root_p[:, 2], m.root_gz
     w, v = m.root_w.norm(dim=-1), m.root_v[:, :2].norm(dim=-1)
     zm = mean(z)
+    joint_speed_sq = torch.zeros(C, device=c.device)
+    for start in range(0, m.num_frames, 262144):
+        frames = slice(start, min(start + 262144, m.num_frames))
+        joint_speed_sq.index_add_(0, c[frames], m.joint_velocity(frames).square().mean(-1))
     f = torch.stack((zm, amin(z), (mean(z * z) - zm * zm).clamp(min=0).sqrt(), amin(gz), mean(gz), mean(w),
-                     mean(w * w).sqrt(), mean((m.qd * m.qd).mean(-1)).sqrt(), mean(v)), 1).float().cpu()
+                     mean(w * w).sqrt(), (joint_speed_sq / n).sqrt(), mean(v)), 1).float().cpu()
     return ((f - f.mean(0)) / f.std(0).clamp(min=1e-6)).clamp(-5, 5)
 
 

@@ -179,6 +179,10 @@ the robot's joint order (`src/partymimic/<robot>/`), and the pelvis pose as the 
 
 ## Train
 
+### CASBOT02 training
+
+The 27-joint CASBOT02 model uses four 5 ms physics steps per policy step. The BONES recipe uses 4,096 environments, stores the motion library in CPU memory, and samples a command delay of 0, 5 or 10 ms. It uses the frozen CASBOT02 cpu9 selection in `manifests/casbot02_bones_cpu9_tracking.csv.gz` and appends X1 and YELLOW once each. [CASBOT02 training instructions](docs/CASBOT02-training.md)
+
 The defaults of `partymimic.train` are the PartyMimic recipe:
 
 ```bash

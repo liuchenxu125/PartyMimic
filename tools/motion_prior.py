@@ -35,6 +35,9 @@ SUPPORT = {
     "rp1": {"left_ankle_roll_link": 0.12, "right_ankle_roll_link": 0.12, "left_wrist_pitch_link": 0.10,
             "right_wrist_pitch_link": 0.10, "left_knee_link": 0.12, "right_knee_link": 0.12, "base_link": 0.20,
             "waist_yaw_link": 0.20},
+    "casbot02": {"left_leg_ankle_roll_link": 0.12, "right_leg_ankle_roll_link": 0.12, "left_wrist_roll_link": 0.10,
+                 "right_wrist_roll_link": 0.10, "left_leg_knee_pitch_link": 0.12, "right_leg_knee_pitch_link": 0.12,
+                 "base_link": 0.20, "waist_yaw_link": 0.20},
 }  # fmt: skip
 SUPPORT["g1mj"] = SUPPORT["g1"]
 
@@ -94,7 +97,7 @@ def main() -> None:
     d = mujoco.MjData(m)
     sup = SUPPORT[a.robot]
     ids, thr = [m.body(b).id for b in sup], np.array(list(sup.values()))
-    loader = load_npz if a.glob.endswith(".npz") else spec.load_motion
+    loader = load_npz if spec.motion_glob != "*.npz" and a.glob.endswith(".npz") else spec.load_motion
     files = sorted(Path(a.motion_dir).glob(a.glob))
     if not files:
         raise SystemExit(f"no {a.glob} in {a.motion_dir}")

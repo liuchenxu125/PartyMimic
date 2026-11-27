@@ -1,0 +1,285 @@
+{
+  "source": "ProtoMotions casbot02.py",
+  "source_sha256": "0fa3c8b076ca0614fa78bce13f6c8f715556c1916715c4ce045bf80fbade6629",
+  "default_joint_pos_source": "User-specified default pose; arm names normalized to the MJCF upper_left_N_joint / upper_right_N_joint names. Waist remains zero.",
+  "default_joint_pos": {
+    "leg_l1_joint": -0.185,
+    "leg_l2_joint": 0.0,
+    "leg_l3_joint": 0.0,
+    "leg_l4_joint": 0.36,
+    "leg_l5_joint": -0.175,
+    "leg_l6_joint": 0.0,
+    "leg_r1_joint": -0.185,
+    "leg_r2_joint": 0.0,
+    "leg_r3_joint": 0.0,
+    "leg_r4_joint": 0.36,
+    "leg_r5_joint": -0.175,
+    "leg_r6_joint": 0.0,
+    "waist_yaw_joint": 0.0,
+    "upper_left_1_joint": 0.1,
+    "upper_left_2_joint": 0.175,
+    "upper_left_3_joint": 0.0,
+    "upper_left_4_joint": -0.35,
+    "upper_left_5_joint": 0.0,
+    "upper_left_6_joint": 0.0,
+    "upper_left_7_joint": 0.0,
+    "upper_right_1_joint": 0.1,
+    "upper_right_2_joint": -0.175,
+    "upper_right_3_joint": 0.0,
+    "upper_right_4_joint": -0.35,
+    "upper_right_5_joint": 0.0,
+    "upper_right_6_joint": 0.0,
+    "upper_right_7_joint": 0.0
+  },
+  "motors": {
+    "leg_l1_joint": {
+      "stiffness": 276.3489232147048,
+      "damping": 17.5929188596,
+      "effort_limit": 120.0,
+      "velocity_limit": 14,
+      "armature": 0.07,
+      "friction": 0.0
+    },
+    "leg_l2_joint": {
+      "stiffness": 276.3489232147048,
+      "damping": 17.5929188596,
+      "effort_limit": 120.0,
+      "velocity_limit": 14,
+      "armature": 0.07,
+      "friction": 0.0
+    },
+    "leg_l3_joint": {
+      "stiffness": 114.48741104609199,
+      "damping": 7.28849495612,
+      "effort_limit": 80.0,
+      "velocity_limit": 14,
+      "armature": 0.029,
+      "friction": 0.0
+    },
+    "leg_l4_joint": {
+      "stiffness": 276.3489232147048,
+      "damping": 17.5929188596,
+      "effort_limit": 120.0,
+      "velocity_limit": 14,
+      "armature": 0.07,
+      "friction": 0.0
+    },
+    "leg_l5_joint": {
+      "stiffness": 114.48741104609199,
+      "damping": 7.28849495612,
+      "effort_limit": 80.0,
+      "velocity_limit": 14,
+      "armature": 0.029,
+      "friction": 0.0
+    },
+    "leg_l6_joint": {
+      "stiffness": 114.48741104609199,
+      "damping": 7.28849495612,
+      "effort_limit": 80.0,
+      "velocity_limit": 14,
+      "armature": 0.029,
+      "friction": 0.0
+    },
+    "leg_r1_joint": {
+      "stiffness": 276.3489232147048,
+      "damping": 17.5929188596,
+      "effort_limit": 120.0,
+      "velocity_limit": 14,
+      "armature": 0.07,
+      "friction": 0.0
+    },
+    "leg_r2_joint": {
+      "stiffness": 276.3489232147048,
+      "damping": 17.5929188596,
+      "effort_limit": 120.0,
+      "velocity_limit": 14,
+      "armature": 0.07,
+      "friction": 0.0
+    },
+    "leg_r3_joint": {
+      "stiffness": 114.48741104609199,
+      "damping": 7.28849495612,
+      "effort_limit": 80.0,
+      "velocity_limit": 14,
+      "armature": 0.029,
+      "friction": 0.0
+    },
+    "leg_r4_joint": {
+      "stiffness": 276.3489232147048,
+      "damping": 17.5929188596,
+      "effort_limit": 120.0,
+      "velocity_limit": 14,
+      "armature": 0.07,
+      "friction": 0.0
+    },
+    "leg_r5_joint": {
+      "stiffness": 114.48741104609199,
+      "damping": 7.28849495612,
+      "effort_limit": 80.0,
+      "velocity_limit": 14,
+      "armature": 0.029,
+      "friction": 0.0
+    },
+    "leg_r6_joint": {
+      "stiffness": 114.48741104609199,
+      "damping": 7.28849495612,
+      "effort_limit": 80.0,
+      "velocity_limit": 14,
+      "armature": 0.029,
+      "friction": 0.0
+    },
+    "upper_left_1_joint": {
+      "stiffness": 130.27877808693228,
+      "damping": 8.29380460524,
+      "effort_limit": 40.0,
+      "velocity_limit": 12.2,
+      "armature": 0.033,
+      "friction": 0.0
+    },
+    "upper_left_2_joint": {
+      "stiffness": 130.27877808693228,
+      "damping": 8.29380460524,
+      "effort_limit": 40.0,
+      "velocity_limit": 12.2,
+      "armature": 0.033,
+      "friction": 0.0
+    },
+    "upper_left_3_joint": {
+      "stiffness": 96.72212312514668,
+      "damping": 6.15752160086,
+      "effort_limit": 30.0,
+      "velocity_limit": 9.3,
+      "armature": 0.0245,
+      "friction": 0.0
+    },
+    "upper_left_4_joint": {
+      "stiffness": 130.27877808693228,
+      "damping": 8.29380460524,
+      "effort_limit": 40.0,
+      "velocity_limit": 12.2,
+      "armature": 0.033,
+      "friction": 0.0
+    },
+    "upper_left_5_joint": {
+      "stiffness": 96.72212312514668,
+      "damping": 6.15752160086,
+      "effort_limit": 30.0,
+      "velocity_limit": 9.3,
+      "armature": 0.0245,
+      "friction": 0.0
+    },
+    "upper_left_6_joint": {
+      "stiffness": 96.72212312514668,
+      "damping": 6.15752160086,
+      "effort_limit": 30.0,
+      "velocity_limit": 9.3,
+      "armature": 0.0245,
+      "friction": 0.0
+    },
+    "upper_left_7_joint": {
+      "stiffness": 96.72212312514668,
+      "damping": 6.15752160086,
+      "effort_limit": 30.0,
+      "velocity_limit": 9.3,
+      "armature": 0.0245,
+      "friction": 0.0
+    },
+    "upper_right_1_joint": {
+      "stiffness": 130.27877808693228,
+      "damping": 8.29380460524,
+      "effort_limit": 40.0,
+      "velocity_limit": 12.2,
+      "armature": 0.033,
+      "friction": 0.0
+    },
+    "upper_right_2_joint": {
+      "stiffness": 130.27877808693228,
+      "damping": 8.29380460524,
+      "effort_limit": 40.0,
+      "velocity_limit": 12.2,
+      "armature": 0.033,
+      "friction": 0.0
+    },
+    "upper_right_3_joint": {
+      "stiffness": 96.72212312514668,
+      "damping": 6.15752160086,
+      "effort_limit": 30.0,
+      "velocity_limit": 9.3,
+      "armature": 0.0245,
+      "friction": 0.0
+    },
+    "upper_right_4_joint": {
+      "stiffness": 130.27877808693228,
+      "damping": 8.29380460524,
+      "effort_limit": 40.0,
+      "velocity_limit": 12.2,
+      "armature": 0.033,
+      "friction": 0.0
+    },
+    "upper_right_5_joint": {
+      "stiffness": 96.72212312514668,
+      "damping": 6.15752160086,
+      "effort_limit": 30.0,
+      "velocity_limit": 9.3,
+      "armature": 0.0245,
+      "friction": 0.0
+    },
+    "upper_right_6_joint": {
+      "stiffness": 96.72212312514668,
+      "damping": 6.15752160086,
+      "effort_limit": 30.0,
+      "velocity_limit": 9.3,
+      "armature": 0.0245,
+      "friction": 0.0
+    },
+    "upper_right_7_joint": {
+      "stiffness": 96.72212312514668,
+      "damping": 6.15752160086,
+      "effort_limit": 30.0,
+      "velocity_limit": 9.3,
+      "armature": 0.0245,
+      "friction": 0.0
+    },
+    "waist_yaw_joint": {
+      "stiffness": 96.72212312514668,
+      "damping": 6.15752160086,
+      "effort_limit": 60.0,
+      "velocity_limit": 14,
+      "armature": 0.039,
+      "friction": 0.0
+    }
+  },
+  "control_dt": 0.02,
+  "physics_dt": 0.005,
+  "action_scale_factor": 0.25,
+  "soft_joint_pos_limit_factor": 0.9,
+  "control_parameters_override": {
+    "path": "casbot02_constants.py",
+    "sha256": "4081a9a009c7794404fbd288a68544648be7903590e126783f8a5034d42e7d98",
+    "fields": [
+      "stiffness",
+      "damping",
+      "effort_limit"
+    ],
+    "action_scale_formula": "0.25 * effort_limit / stiffness",
+    "extensions": {
+      "waist_yaw_joint": "Use the declared CASBOT02_WAIST_YAW_ACTUATOR (not included in the source articulation tuple).",
+      "upper_left_6_joint / upper_left_7_joint / upper_right_6_joint / upper_right_7_joint": "Extend CASBOT02_ARM_LIGHT_ACTUATOR to the four additional 27-DOF wrist joints."
+    },
+    "scope": "KP, KD and torque caps changed. Armature, friction, velocity limits and delay remain the existing project settings."
+  },
+  "armature_override": {
+    "date": "2026-10-28",
+    "joints": [
+      "leg_l3_joint",
+      "leg_l5_joint",
+      "leg_l6_joint",
+      "leg_r3_joint",
+      "leg_r5_joint",
+      "leg_r6_joint"
+    ],
+    "previous": 0.039,
+    "value": 0.029,
+    "scope": "Light-leg reflected inertia only; KP, KD, effort limits and action scales unchanged."
+  }
+}

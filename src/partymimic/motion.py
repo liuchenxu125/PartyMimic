@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import csv
 import glob
+import hashlib
+import io
+import json
 import os
+from pathlib import Path
+from collections import defaultdict
 from typing import Callable
 
 import numpy as np
@@ -11,12 +17,14 @@ import torch
 
 from . import terrain
 from .kinematics import Kinematics
+from .mapped_host import MappedHost
 from .robot import MotionArrays, RobotSpec
 from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
 
 CONTROL_DT = 0.02
 BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
 LAZY_FK_FRAMES = 20_000_000  # above this many frames the tracked-body states are not stored (PM_LAZY_FK=0/1 forces)
+_PACKED_BATCH_FRAMES = 131072
 
 
 GOAL_Q_OFFSET = 15  # index of the joint positions q(f+1) in the goal vector (first future frame: dp 3, rot 6, v 3, w 3, then q)
@@ -34,14 +42,23 @@ SPARSE5_ERR = 4 * 3 + 4 * 3 + 3
 OBS_ERRS = ("none", "kp")
 
 
+def ankle_indices(tracked: tuple[str, ...]) -> list[int]:
+    """Tracked ankle-roll body for each foot, in left, right order."""
+    feet = []
+    for side in ("left_", "right_"):
+        matches = [i for i, name in enumerate(tracked) if name.startswith(side) and name.endswith("_ankle_roll_link")]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one {side}ankle-roll body in {tracked}")
+        feet.append(matches[0])
+    return feet
+
+
 def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
-    """Tracked-body indices of pelvis, head, left / right wrist, left / right ankle. Neither robot has a head link: the
-    head is rigid on the torso (G1 torso_link, RP1 waist_yaw_link, whose mesh carries the head)."""
+    """Root, rigid torso/head orientation, left/right wrists and left/right feet."""
     head = next(n for n in ("waist_yaw_link", "torso_link") if n in tracked)
     wrist = [n for n in tracked if "_wrist_" in n]
-    names = [tracked[0], head, *(next(n for n in wrist if n.startswith(s)) for s in ("left", "right")),
-             "left_ankle_roll_link", "right_ankle_roll_link"]  # fmt: skip
-    return [tracked.index(n) for n in names]
+    names = [tracked[0], head, *(next(n for n in wrist if n.startswith(s)) for s in ("left", "right"))]
+    return [tracked.index(n) for n in names] + ankle_indices(tracked)
 
 
 class MotionLib:
@@ -53,23 +70,21 @@ class MotionLib:
         for f in files:
             p, quat, j, src_fps = load_motion(f)
             p, quat, j = (torch.tensor(x, dtype=torch.float32) for x in (p, quat, j))
-            # resample to 50 Hz
+            # SuperMimic exports and prepared PartyMimic NPZs are already at the
+            # control rate. Preserve their exact frames, including the endpoint.
             T_src = p.shape[0]
-            dur = (T_src - 1) / src_fps
-            n = int(np.floor(dur / CONTROL_DT)) + 1
-            t = torch.arange(n, dtype=torch.float32) * CONTROL_DT * src_fps
-            i0 = torch.clamp(t.floor().long(), max=T_src - 2)
-            a = (t - i0.float()).clamp(0, 1)
-            p = p[i0] * (1 - a[:, None]) + p[i0 + 1] * a[:, None]
-            j = j[i0] * (1 - a[:, None]) + j[i0 + 1] * a[:, None]
-            quat = quat_slerp(quat[i0], quat[i0 + 1], a)
+            if src_fps != 1.0 / CONTROL_DT:
+                dur = (T_src - 1) / src_fps
+                n = int(np.floor(dur / CONTROL_DT)) + 1
+                t = torch.arange(n, dtype=torch.float32) * CONTROL_DT * src_fps
+                i0 = torch.clamp(t.floor().long(), max=T_src - 2)
+                a = (t - i0.float()).clamp(0, 1)
+                p = p[i0] * (1 - a[:, None]) + p[i0 + 1] * a[:, None]
+                j = j[i0] * (1 - a[:, None]) + j[i0 + 1] * a[:, None]
+                quat = quat_slerp(quat[i0], quat[i0 + 1], a)
             ps.append(p), qs.append(quat), js.append(j)
-            lens.append(n)
-        self.clip_len = torch.tensor(lens, device=device)
-        self.clip_start = torch.cumsum(torch.cat((torch.zeros(1, dtype=torch.long), torch.tensor(lens[:-1], dtype=torch.long))), 0).to(device)  # dtype: one clip gives an empty (float) tensor
-        self.clip_end = self.clip_start + self.clip_len - 1  # last valid frame (inclusive)
-        self.num_frames = int(sum(lens))
-        self.clip_id = torch.cat([torch.full((n,), i, dtype=torch.long) for i, n in enumerate(lens)]).to(device)
+            lens.append(len(p))
+        self._set_lengths(lens)
 
         root_p, root_R, root_v, root_w, jq, jqd = [], [], [], [], [], []
         for p, quat, j in zip(ps, qs, js):
@@ -84,8 +99,40 @@ class MotionLib:
             root_p.append(p), root_R.append(R), root_v.append(v), root_w.append(w), jq.append(j), jqd.append(qd)
         cat = lambda xs: torch.cat(xs).to(device)  # noqa: E731
         self.root_p, self.root_R, self.root_v, self.root_w = cat(root_p), cat(root_R), cat(root_v), cat(root_w)
-        self.q, self.qd = cat(jq), cat(jqd)
+        self.q, self._qd = cat(jq), cat(jqd)
         del ps, qs, js, root_p, root_R, root_v, root_w, jq, jqd
+        self._finish_loading(kin)
+
+    def _set_lengths(self, lengths):
+        self.clip_len = torch.as_tensor(lengths, dtype=torch.long, device=self.device)
+        self.num_frames = int(sum(lengths))
+        self.clip_start = self.clip_len.cumsum(0) - self.clip_len
+        self.clip_end = self.clip_start + self.clip_len - 1
+
+    @property
+    def qd(self):
+        """Joint velocities, computed on access for large packed libraries using lazy FK."""
+        return self._qd if self._qd is not None else _LazyJointVelocity(self)
+
+    def joint_velocity(self, f):
+        """Frame-indexed joint velocities with one-sided differences at clip endpoints."""
+        if self._qd is not None:
+            return self._qd[f]
+        if isinstance(f, slice):
+            indices = range(*f.indices(self.num_frames))
+            f = torch.arange(len(indices), device=self.q.device) * indices.step + indices.start
+        else:
+            f = torch.as_tensor(f, device=self.q.device)
+            if f.dtype == torch.bool:
+                f = torch.where(f)[0]
+        clip = self.clip_id[f]
+        f = torch.where(f < 0, f + self.num_frames, f)
+        prev = torch.maximum(f - 1, self.clip_start[clip])
+        nxt = torch.minimum(f + 1, self.clip_end[clip])
+        dt = (nxt - prev).float().unsqueeze(-1) * CONTROL_DT
+        return (self.q[nxt] - self.q[prev]) / dt
+
+    def _finish_loading(self, kin):
         self.kin = kin
         lazy = os.environ.get("PM_LAZY_FK")
         # tracked-body states take 1.3 KB per frame (G1): large libraries recompute them from the root and joints
@@ -97,7 +144,8 @@ class MotionLib:
                 bp, bR, bv, bw = [], [], [], []
                 for s in range(0, self.num_frames, 65536):
                     e = min(s + 65536, self.num_frames)
-                    out = kin.forward(self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e])
+                    out = kin.forward(self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e],
+                                      self.q[s:e], self.joint_velocity(slice(s, e)))
                     bp.append(out[0]), bR.append(out[1]), bv.append(out[2]), bw.append(out[3])
                 self.body_p, self.body_R, self.body_v, self.body_w = torch.cat(bp), torch.cat(bR), torch.cat(bv), torch.cat(bw)
         # per-frame static goal parts: q, qd, root velocities in the root frame
@@ -105,85 +153,223 @@ class MotionLib:
         self.root_v_local = (Rt @ self.root_v.unsqueeze(-1)).squeeze(-1)
         self.root_w_local = (Rt @ self.root_w.unsqueeze(-1)).squeeze(-1)
         self.root_gz = self.root_R[:, 2, 2]  # -(projected gravity z) of the reference root: g_b = R^T (0,0,-1)
-        # 1 s bins
-        bin_clip, bin_start = [], []
-        for c in range(len(lens)):
-            nb = int(np.ceil(lens[c] / BIN_FRAMES))
-            for b in range(nb):
-                bin_clip.append(c)
-                bin_start.append(int(self.clip_start[c]) + b * BIN_FRAMES)
-        self.bin_clip = torch.tensor(bin_clip, device=device)
-        self.bin_start = torch.tensor(bin_start, device=device)
-        self.num_bins = len(bin_start)
-        # bins tile every clip from its first frame, so a frame's bin is the last bin starting at or before it
-        fr = torch.arange(self.num_frames, device=device)
-        self.frame_bin = torch.searchsorted(self.bin_start, fr, right=True) - 1
-        del fr
+        self._init_bins()
+
+    def _init_bins(self) -> None:
+        """Tile each clip with one-second bins, including its last partial bin."""
+        dev = self.device
+        self.clip_id = torch.repeat_interleave(self.clip_len, output_size=self.num_frames)
+        per_clip = (self.clip_len + BIN_FRAMES - 1) // BIN_FRAMES
+        first_bin = per_clip.cumsum(0) - per_clip
+        self.num_bins = int(per_clip.sum())
+        self.bin_clip = torch.repeat_interleave(per_clip, output_size=self.num_bins)
+        offset = torch.arange(self.num_bins, device=dev) - first_bin[self.bin_clip]
+        self.bin_start = self.clip_start[self.bin_clip] + BIN_FRAMES * offset
+        widths = (self.clip_len[self.bin_clip] - BIN_FRAMES * offset).clamp(max=BIN_FRAMES)
+        self.frame_bin = torch.repeat_interleave(widths, output_size=self.num_frames)
 
     def bin_features(self) -> torch.Tensor:
         """(num_bins, 5) per 1 s bin of the reference: root height mean and std, log(1 + horizontal root speed),
         |yaw rate|, log(1 + joint speed norm)."""
-        fb, nb = self.frame_bin, self.num_bins
-        cnt = torch.zeros(nb, device=self.device).index_add_(0, fb, torch.ones_like(fb, dtype=torch.float32))
-        mean = lambda x: torch.zeros(nb, device=self.device).index_add_(0, fb, x) / cnt  # noqa: E731
-        z = self.root_p[:, 2]
-        mz = mean(z)
-        sz = (mean(z * z) - mz**2).clamp(min=0).sqrt()
-        sp = torch.log1p(mean(self.root_v[:, :2].norm(dim=-1)))
-        return torch.stack((mz, sz, sp, mean(self.root_w[:, 2].abs()), torch.log1p(mean(self.qd.norm(dim=-1)))), -1)
+        sums = torch.zeros(self.num_bins, 5, device=self.device)
+        for s in range(0, self.num_frames, 262144):
+            rows = slice(s, min(s + 262144, self.num_frames))
+            z = self.root_p[rows, 2]
+            features = torch.stack((z, z.square(), self.root_v[rows, :2].norm(dim=-1),
+                                    self.root_w[rows, 2].abs(), self.joint_velocity(rows).norm(dim=-1)), -1)
+            sums.index_add_(0, self.frame_bin[rows], features)
+        counts = (self.clip_end[self.bin_clip] + 1 - self.bin_start).clamp(max=BIN_FRAMES)
+        mz, mz2, speed, yaw, joint_speed = (sums / counts[:, None]).unbind(-1)
+        return torch.stack((mz, (mz2 - mz.square()).clamp(min=0).sqrt(), speed.log1p(), yaw, joint_speed.log1p()), -1)
 
     def bin_clusters(self, k: int, iters: int = 50, seed: int = 0) -> torch.Tensor:
         """k-means labels (num_bins,) of the standardized bin_features."""
         x = self.bin_features()
+        if len(x) == 1:
+            return torch.zeros(1, dtype=torch.long, device=x.device)
         x = (x - x.mean(0)) / x.std(0).clamp(min=1e-6)
+        k = min(k, len(x))
         g = torch.Generator(device="cpu").manual_seed(seed)
         c = x[torch.randperm(len(x), generator=g)[:k].to(x.device)]
+
+        def assign():
+            # Limit the bins-by-centres distance matrix for million-bin libraries.
+            return torch.cat([torch.cdist(block, c).argmin(1) for block in x.split(65536)])
+
         for _ in range(iters):
-            lab = torch.cdist(x, c).argmin(1)
+            lab = assign()
             for j in range(k):
-                m = lab == j
-                if m.any():
-                    c[j] = x[m].mean(0)
-        return torch.cdist(x, c).argmin(1)
+                points = x[lab == j]
+                if len(points):
+                    c[j] = points.mean(0)
+        return assign()
 
     @staticmethod
-    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
-        files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
-        if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
-            return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz)
-        return MotionLib(files, kin, device, robot.load_motion)
+    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, *, storage_device: str | None = None) -> MotionLib:
+        """Load a clip, a clip directory or a packed library, optionally in CUDA-mapped host memory."""
+        mapped = storage_device == "cpu" and torch.device(device).type == "cuda"
+        load_device = "cpu" if mapped else device
+        load_kin = Kinematics(robot, "cpu") if mapped else kin
+        if Path(path).is_file():
+            if Path(path).match(robot.motion_glob):
+                loader = robot.load_motion
+            elif Path(path).suffix == ".npz":
+                loader = load_npz
+            else:
+                raise ValueError(f"{path}: expected a {robot.motion_glob} or *.npz motion for {robot.name}")
+            lib = MotionLib([str(path)], load_kin, load_device, loader)
+        elif (Path(path) / "motion_index.json").is_file():
+            lib = MotionLib._from_packed(Path(path), robot, load_kin, load_device, materialize_qd=mapped)
+        else:
+            files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
+            loader = robot.load_motion
+            if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
+                files = sorted(glob.glob(os.path.join(path, "*.npz")))
+                if not files:
+                    raise FileNotFoundError(f"No {robot.name} motion files in {path} (expected {robot.motion_glob} or *.npz)")
+                loader = load_npz
+            lib = MotionLib(files, load_kin, load_device, loader)
+        if mapped:
+            lib._map_to_cuda(kin, device)
+        return lib
+
+    _host_storage: dict[str, MappedHost] | None = None
+
+    @property
+    def mapped_host_bytes(self):
+        return sum(allocation.nbytes for allocation in self._host_storage.values()) if self._host_storage else 0
+
+    def _host_tensor(self, name, source):
+        """Publish a CPU tensor into mapped RAM, holding the host allocation for this library."""
+        if not source.numel():
+            return source.to(self.device)
+        owner = MappedHost(source.shape, source.dtype, self.device)
+        owner.cpu.copy_(source)
+        self._host_storage[name] = owner
+        return owner.tensor(self.device)
+
+    def _map_to_cuda(self, kin, device):
+        self.kin, self.device, self._host_storage = kin, device, {}
+        # root_gz is a strided view of root_R, not a second storage allocation.
+        del self.root_gz
+        for name in tuple(vars(self)):
+            value = getattr(self, name)
+            if isinstance(value, torch.Tensor):
+                setattr(self, name, self._host_tensor(name, value))
+        self.root_gz = self.root_R[:, 2, 2]
+        print(f"MotionLib: {self.mapped_host_bytes:,} bytes in mapped pinned CPU RAM "
+              f"({len(self._host_storage)} CUDA-verified host allocations); CUDA reads frames on demand", flush=True)
+
+    @classmethod
+    def _from_packed(cls, path: Path, robot: RobotSpec, kin: Kinematics, device: str, *, materialize_qd=False) -> MotionLib:
+        """Load tools/data/prepare_casbot02.py --packed without opening an NPZ per clip."""
+        info = json.loads((path / "motion_index.json").read_text())
+        if (info["format"] != "casbot02-50hz-v1" or info["robot"] != robot.name
+                or tuple(info["joint_names"]) != robot.joint_names):
+            raise ValueError(f"{path}: packed library does not match the requested robot and joint order")
+        snapshot = (path / "manifest.csv").read_bytes()
+        if hashlib.sha256(snapshot).hexdigest() != info["manifest_sha256"]:
+            raise ValueError(f"{path}: selected motion manifest differs from the packed data")
+        rows = csv.DictReader(io.StringIO(snapshot.decode("utf-8-sig")))
+        selected = [(row["name"], int(row["frames"])) for row in rows if row["keep"] == "1"]
+        lengths = [n for _, n in selected]
+        raw = np.load(path / "frames.npy", mmap_mode="r", allow_pickle=False)
+        total = sum(lengths)
+        if (not selected or min(lengths) < 2 or len(selected) != info["clip_count"] or total != info["frame_count"]
+                or raw.dtype != np.float32 or raw.shape != (total, 7 + robot.num_joints)):
+            raise ValueError(f"{path}: inconsistent packed frame/clip dimensions")
+        lib = cls.__new__(cls)
+        lib.device = device
+        lib.names = [name for name, _ in selected]
+        lib._set_lengths(lengths)
+        lib.root_p = torch.empty((total, 3), dtype=torch.float32, device=device)
+        lib.root_R = torch.empty((total, 3, 3), dtype=torch.float32, device=device)
+        lib.root_v, lib.root_w = torch.empty_like(lib.root_p), torch.empty_like(lib.root_p)
+        lib.q = torch.empty((total, robot.num_joints), dtype=torch.float32, device=device)
+        # A full second joint array costs 4.6 GiB for the historical CASBOT02 library.
+        # Derivatives at sampled frames use the same finite differences as the native-rate loader.
+        lazy_qd = not materialize_qd and total > LAZY_FK_FRAMES and os.environ.get("PM_LAZY_FK", "1") == "1"
+        lib._qd = None if lazy_qd else torch.empty_like(lib.q)
+        # Batch full clips, preserving central differences and one-sided endpoints on each clip.
+        bounds = np.concatenate(([0], np.cumsum(lengths)))
+        c = 0
+        while c < len(lengths):
+            c_end = max(c + 1, int(np.searchsorted(bounds, bounds[c] + _PACKED_BATCH_FRAMES, side="right")) - 1)
+            s, e = bounds[c], bounds[c_end]
+            data = torch.from_numpy(np.array(raw[s:e], copy=True))
+            p, R, q = data[:, :3], quat_to_mat(data[:, 3:7]), data[:, 7:]
+            idx = torch.arange(e - s)
+            prev, nxt = idx - 1, idx + 1
+            starts, ends = bounds[c:c_end] - s, bounds[c + 1:c_end + 1] - s - 1
+            prev[starts], nxt[ends] = idx[starts], idx[ends]
+            dt = ((nxt - prev).float() * CONTROL_DT).unsqueeze(-1)
+            lib.root_p[s:e], lib.root_R[s:e], lib.q[s:e] = p, R, q
+            lib.root_v[s:e] = (p[nxt] - p[prev]) / dt
+            if lib._qd is not None:
+                lib._qd[s:e] = (q[nxt] - q[prev]) / dt
+            lib.root_w[s:e] = so3_log(R[nxt] @ R[prev].transpose(-1, -2)) / dt
+            c = c_end
+        lib._finish_loading(kin)
+        return lib
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
         """Speed-branch reference foot contact (num_frames, len(feet)): height below the clip's own floor (the
         q-quantile of that foot's height in the clip) + margin, and horizontal speed below vmax. A fixed 4.5 cm
         threshold misses most stance frames of clips whose retargeted feet sit ~1 cm higher (LAFAN1 subject1:
         floor ~4.5 cm against ~3.5 cm for the others)."""
-        z, vh = [], []
+        chunk = 65536
+        shape = (self.num_frames, len(feet))
+        if self._host_storage is None:
+            z = torch.empty(shape, device=self.device)
+            self.ref_contact = torch.empty_like(z)
+        else:
+            heights_owner = MappedHost(shape, torch.float32, self.device)
+            z = heights_owner.tensor(self.device)
+            contacts_owner = MappedHost(shape, torch.float32, self.device)
+            self._host_storage["ref_contact"] = contacts_owner
+            self.ref_contact = contacts_owner.tensor(self.device)
         with torch.no_grad():
-            for s in range(0, self.num_frames, 65536):
-                f = torch.arange(s, min(s + 65536, self.num_frames), device=self.device)
+            for s in range(0, self.num_frames, chunk):
+                end = min(s + chunk, self.num_frames)
+                f = torch.arange(s, end, device=self.device)
                 bp, _, bv, _ = self.bodies(f)
                 zf = bp[:, feet, 2]
                 if self.terrain_boxes is not None:  # height above the terrain under the foot
                     zf = zf - terrain.top(self.terrain_boxes[self.clip_id[f]], bp[:, feet, 0], bp[:, feet, 1])
-                z.append(zf), vh.append(bv[:, feet, :2].norm(dim=-1))
-        z, vh = torch.cat(z), torch.cat(vh)
-        floor = torch.zeros_like(z)
-        for s, n in zip(self.clip_start.tolist(), self.clip_len.tolist()):
-            floor[s : s + n] = z[s : s + n].quantile(q, dim=0)
-        self.ref_contact = ((z < floor + margin) & (vh < vmax)).float()
+                z[s:end] = zf
+                self.ref_contact[s:end] = bv[:, feet, :2].norm(dim=-1) < vmax
+
+            # Clips of equal length share a batched quantile call. Each foot keeps its own
+            # per-clip floor and the frame-height scratch array is allocated only once.
+            clips_by_length = defaultdict(list)
+            for clip, length in enumerate(self.clip_len.tolist()):
+                clips_by_length[length].append(clip)
+            for length, clips in clips_by_length.items():
+                offsets = torch.arange(length, device=self.device)
+                ids = torch.tensor(clips, device=self.device)
+                for batch in ids.split(max(1, chunk // length)):
+                    frames = self.clip_start[batch, None] + offsets
+                    heights = z[frames]
+                    floor = heights.quantile(q, dim=1, keepdim=True)
+                    self.ref_contact[frames] *= heights < floor + margin
+        if self._host_storage is not None:
+            print(f"MotionLib: {self.mapped_host_bytes:,} bytes in mapped pinned CPU RAM including reference contacts",
+                  flush=True)
 
     def bodies(self, f: torch.Tensor):
         """Tracked-body positions, rotations, linear and angular velocities of reference frames f (any shape)."""
         if self.lazy_fk:
-            return self.kin.forward(self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f])
+            return self.kin.forward(self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.joint_velocity(f))
         return self.body_p[f], self.body_R[f], self.body_v[f], self.body_w[f]
 
     terrain_boxes: torch.Tensor | None = None  # --terrain: (num_clips, terrain.BOXES, terrain.BOX), set_terrain
 
     def set_terrain(self, motion_dir: str) -> int:
         """Load the clips' terrain (terrain.load) before set_ref_contact; returns the number of terrain clips."""
-        self.terrain_boxes, n = terrain.load(motion_dir, self.names, self.device)
+        dev = "cpu" if self._host_storage is not None else self.device
+        directory = Path(motion_dir)
+        boxes, n = terrain.load(str(directory.parent if directory.is_file() else directory), self.names, dev)
+        self.terrain_boxes = self._host_tensor("terrain_boxes", boxes) if self._host_storage is not None else boxes
         return n
 
     interface = "joint"
@@ -198,6 +384,9 @@ class MotionLib:
             self.kp = sparse5_bodies(tuple(tracked))
             if self.lazy_fk:
                 self.kp_p, self.kp_R = _LazyBodies(self, 0, self.kp), _LazyBodies(self, 1, self.kp)
+            elif self._host_storage is not None:
+                self.kp_p = self._host_tensor("kp_p", self._host_storage["body_p"].cpu[:, self.kp])
+                self.kp_R = self._host_tensor("kp_R", self._host_storage["body_R"].cpu[:, self.kp])
             else:
                 self.kp_p, self.kp_R = self.body_p[:, self.kp].contiguous(), self.body_R[:, self.kp].contiguous()
 
@@ -226,12 +415,20 @@ class MotionLib:
         dp = mv3(Ht, self.root_p[fut] - self.root_p[f].unsqueeze(1))
         rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
         feats = torch.cat(
-            (dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.qd[fut] * 0.1), -1
+            (dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.joint_velocity(fut) * 0.1), -1
         )  # (B,K,15+2J)
         return feats.reshape(f.shape[0], -1)
 
     def ref_state(self, f: torch.Tensor):
-        return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.qd[f]
+        return self.root_p[f], self.root_R[f], self.root_v[f], self.root_w[f], self.q[f], self.joint_velocity(f)
+
+
+class _LazyJointVelocity:
+    def __init__(self, lib: MotionLib):
+        self.lib = lib
+
+    def __getitem__(self, frames):
+        return self.lib.joint_velocity(frames)
 
 
 class _LazyBodies:
