@@ -21,7 +21,8 @@ import os
 
 parser = argparse.ArgumentParser()
 parser.add_argument("ckpts", nargs="+")
-parser.add_argument("--robot", type=str, default="g1")
+parser.add_argument("--robot", help="defaults to the checkpoint's robot")
+parser.add_argument("--motion_dir", help="defaults to the robot's motion directory")
 parser.add_argument("--out", type=str, default="results/metrics")
 args = parser.parse_args()
 
@@ -32,28 +33,30 @@ from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
-from partymimic.motion import MotionLib
+from partymimic.motion import MotionLib, ankle_indices
 from partymimic.networks import Policy, policy_kwargs
 from partymimic.robot import get_robot
 
-CONTACT_Z = 0.045  # ankle-roll link origin height below which a foot counts as in contact (flat foot: ~0.035 m)
-FLAT_Z = 0.033
-
 torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
-robot = get_robot(args.robot)
+run_args = torch.load(args.ckpts[0], map_location="cpu", weights_only=True, mmap=True)["args"]
+robot = get_robot(args.robot or run_args.get("robot", "g1"))
+FLAT_Z = robot.flat_foot_height
+CONTACT_Z = robot.contact_height
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(robot.motion_dir, robot, kin, dev)
-_args_json = os.path.join(os.path.dirname(args.ckpts[0]), "args.json")  # one interface for all checkpoints (load_policy)
-motion.set_interface(json.load(open(_args_json)).get("interface", "joint") if os.path.exists(_args_json) else "joint",
-                     robot.tracked_bodies)
+motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev,
+                            storage_device="cpu" if run_args.get("motion_device") == "cpu" else None,
+                            supermimic=run_args.get("control_profile") == "supermimic")
+motion.set_interface(run_args.get("interface", "joint"), robot.tracked_bodies, run_args.get("obs_err") or "none")
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
-FEET = [robot.tracked_bodies.index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]
+FEET = ankle_indices(robot.tracked_bodies)
 
 
 def load_policy(ck):
     a_ = ck["args"]
+    if (a_.get("control_profile") == "supermimic") != motion.supermimic:
+        raise ValueError("All jointly evaluated checkpoints must use the same control profile")
     assert a_.get("interface", "joint") == motion.interface, "all checkpoints need the same --interface"
     widths = lambda key: tuple(int(x) for x in a_.get(key, "2048,1024,512,256").split(","))  # noqa: E731
     pi = Policy(mdp.obs_dim, motion.goal_dim(a_["goal_frames"]), robot.num_joints, hist=a_["hist"],

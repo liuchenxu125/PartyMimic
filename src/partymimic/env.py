@@ -122,6 +122,7 @@ class TrackingSim:
         self.J = robot.num_joints
         self.spec = robot
         self.motion, self.mdp, self.gamma = motion, mdp, gamma
+        self.supermimic = getattr(motion, "supermimic", False)
         self.eval_mode = eval_mode
         self.randomize = (not eval_mode) if randomize is None else randomize
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
@@ -129,6 +130,10 @@ class TrackingSim:
         dev = self.device
         self.default_q = self.robot.data.default_joint_pos[0].clone()
         self.alpha = torch.tensor(robot.action_scale_list(), device=dev)
+        self.reset_q_lo, self.reset_q_hi = mdp.kin.q_lo, mdp.kin.q_hi
+        if self.supermimic:
+            # The reproduction clips only the initial *state* to 90% of the hard joint range.
+            self.reset_q_lo, self.reset_q_hi = self.robot.data.soft_joint_pos_limits[0].unbind(-1)
 
         # ---- sim context xi (layout in partymimic.dr; paper setup: friction, joint offsets, com offset) ----
         self.layout = XiLayout(robot, dev)
@@ -140,7 +145,8 @@ class TrackingSim:
             self.terrain_mocap = torch.tensor([int(mj.body_mocapid[mj.body(f"terrain{i}").id]) for i in range(terrain.BOXES)],
                                               device=dev)
             self.sim.expand_model_fields(("geom_aabb", "geom_rbound", "geom_size"))
-        self.randomizer = DomainRandomizer(robot, self.layout, self, eval_mode=not self.randomize)
+        self.randomizer = DomainRandomizer(robot, self.layout, self, eval_mode=not self.randomize,
+                                           fixed_joint_offset=self.supermimic)
         if terrain.enabled:
             self.randomizer.ground_geoms = torch.cat((self.randomizer.ground_geoms, self.terrain_geom))
         self.randomizer.startup(self.xi)
@@ -163,6 +169,7 @@ class TrackingSim:
         self.ep_step = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.a_prev = torch.zeros(self.N, self.J, device=dev)
         self.lag_lo = self.lag_hi = 0
+        self.episode_lag = None
         self.prev_target = torch.zeros(self.N, self.J, device=dev)
         self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
@@ -261,7 +268,7 @@ class TrackingSim:
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
                 qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
-        q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        q = torch.clamp(q, self.reset_q_lo, self.reset_q_hi)
         # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
         self.sim.reset(env_ids)
         self.scene.reset(env_ids)
@@ -270,10 +277,16 @@ class TrackingSim:
         self.robot.write_root_link_velocity_to_sim(torch.cat((v, w), -1), env_ids=env_ids)
         self.robot.write_joint_position_to_sim(q, env_ids=env_ids)
         self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
-        self.robot.set_joint_position_target(q, env_ids=env_ids)
+        if not self.supermimic:
+            self.robot.set_joint_position_target(q, env_ids=env_ids)
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
         self.a_prev.index_fill_(0, env_ids, 0.0)
+        if self.episode_lag is not None:
+            self.episode_lag[env_ids] = self._draw_lag(n)
+            # SuperMimic resets and clears the actuator bus, then writes its zero target once
+            # before the first policy action. No target from the previous episode is replayed.
+            self.prev_target.index_fill_(0, env_ids, 0.0)
         self.start_bin[env_ids] = bins
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
         self.ep_ret.index_fill_(0, env_ids, 0.0)
@@ -309,7 +322,7 @@ class TrackingSim:
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
                 qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
-        q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        q = torch.clamp(q, self.reset_q_lo, self.reset_q_hi)
         # Simulation.reset (solver warm start, controls, ...) of the masked worlds, before the writes
         sim = self.sim
         sim._reset_mask.copy_(d)
@@ -332,10 +345,14 @@ class TrackingSim:
         qvel[:, va] = torch.where(d1, torch.cat((v, quat_apply_inverse(pose[:, 3:7], w)), -1), qvel[:, va])
         qpos[:, idx.joint_q_adr] = torch.where(d1, q, qpos[:, idx.joint_q_adr])
         qvel[:, idx.joint_v_adr] = torch.where(d1, qd, qvel[:, idx.joint_v_adr])
-        ed.joint_pos_target.copy_(torch.where(d1, q, ed.joint_pos_target))
+        if not self.supermimic:
+            ed.joint_pos_target.copy_(torch.where(d1, q, ed.joint_pos_target))
         self.f.copy_(torch.where(d, frames, self.f))
         self.ep_step.masked_fill_(d, 0)
         self.a_prev.masked_fill_(d1, 0.0)
+        if self.episode_lag is not None:
+            self.episode_lag.copy_(torch.where(d, self._draw_lag(N), self.episode_lag))
+            self.prev_target.masked_fill_(d1, 0.0)
         self.start_bin.copy_(torch.where(d, bins, self.start_bin))
         self.ep_disc_ret.masked_fill_(d, 0.0)
         self.ep_ret.masked_fill_(d, 0.0)
@@ -429,11 +446,17 @@ class TrackingSim:
 
     # ------------------------------------------------------------------ step
     def set_act_lag(self, lo: int, hi: int) -> None:
-        """Command lag of lo..hi physics substeps, drawn per control step and env (training randomization only): the
-        previous joint target holds for that many substeps of the step. The first step of an episode is not delayed,
-        as its a_prev (zero) does not describe the reset target."""
+        """Hold the previous target for lo..hi physics substeps during training.
+
+        PartyMimic draws each control step and applies the first action immediately. The SuperMimic
+        reproduction draws once per environment per episode and primes the bus at reset with zero.
+        """
         assert 0 <= lo <= hi <= DECIMATION, (lo, hi)
         self.lag_lo, self.lag_hi = lo, hi
+        self.episode_lag = self._draw_lag(self.N) if self.supermimic and self.randomize and hi else None
+
+    def _draw_lag(self, n: int) -> torch.Tensor:
+        return torch.randint(self.lag_lo, self.lag_hi + 1, (n,), device=self.device)
 
     def step(self, a: torch.Tensor) -> dict:
         out = self.step_core(a)
@@ -455,11 +478,20 @@ class TrackingSim:
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
-        target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
+        offset = xi[:, 1 : 1 + self.J]
+        if self.supermimic:
+            # JointPositionAction applies encoder bias after scaling. MuJoCo's built-in
+            # position actuator computes the bounded PD force on each physics substep.
+            target = self.default_q + self.alpha * a - offset
+        else:
+            target = self.default_q + offset + self.alpha * a
         lagged = self.randomize and self.lag_hi > 0
         if lagged:
-            lag = torch.randint(self.lag_lo, self.lag_hi + 1, (self.N,), device=self.device)
-            lag = torch.where(ep_step == 0, 0, lag).unsqueeze(-1)
+            if self.episode_lag is None:
+                lag = torch.where(ep_step == 0, 0, self._draw_lag(self.N))
+            else:
+                lag = self.episode_lag
+            lag = lag.unsqueeze(-1)
         else:
             self.robot.set_joint_position_target(target)
         for k in range(DECIMATION):

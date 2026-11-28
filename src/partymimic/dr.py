@@ -34,8 +34,8 @@ class DomainRandCfg:
     """Regex of the robot geoms that get it (None: every robot geom). Robot geoms win over the
     ground either by MuJoCo's max-of-pair rule (ground at the bottom of the range) or by priority."""
     joint_offset: dict[str, float] = field(default_factory=lambda: {".*": 0.01})
-    """Joint regex -> half-range (rad) of the encoder offset, per episode: the policy reads q + bias and
-    the PD target moves by -bias, as on a robot whose encoder zero is off."""
+    """Joint regex -> half-range (rad) of the encoder offset. PartyMimic redraws the target offset
+    per episode. The SuperMimic profile stores the measured-angle bias and draws it at startup."""
     com_mass_range: tuple[float, float] | None = None
     """None: ``com_body`` CoM offset once per env. Otherwise ``com_body`` is randomized per episode by
     pseudo-inertia: mass scale in this range and CoM shift in ``RobotSpec.com_range``."""
@@ -102,7 +102,7 @@ class XiLayout:
         self.link_bodies: list[str] = []
         if c.link_mass_range is not None:
             m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
-            excl = (robot.com_body, *c.link_mass_exclude)
+            excl = (re.escape(robot.com_body), *c.link_mass_exclude)
             self.link_bodies = [m.body(b).name for b in range(1, m.nbody)
                                 if not any(re.fullmatch(p, m.body(b).name) for p in excl)]  # fmt: skip
             add("link_mass", [sum(c.link_mass_range) / 2] * len(self.link_bodies),
@@ -146,13 +146,14 @@ class DomainRandomizer:
     ``device``, which mjlab's ``dr`` functions use).
     """
 
-    def __init__(self, robot: RobotSpec, layout: XiLayout, env, eval_mode: bool):
+    def __init__(self, robot: RobotSpec, layout: XiLayout, env, eval_mode: bool, fixed_joint_offset: bool = False):
         self.cfg, self.spec, self.layout, self.env = robot.dr, robot, layout, env
         self.eval_mode = eval_mode
+        self.fixed_joint_offset = fixed_joint_offset
         c, sim, ent = self.cfg, env.sim, env.robot
         dev = env.device
         self.J = robot.num_joints
-        self.com_body_id = ent.indexing.body_ids[ent.find_bodies(robot.com_body)[0][0]]
+        self.com_body_id = ent.indexing.body_ids[ent.body_names.index(robot.com_body)]
         self.joint_offset_half = torch.tensor(_match(c.joint_offset, robot.joint_names), device=dev)
         geom_names = ent.geom_names
         self.friction_geoms = (ent.indexing.geom_ids if c.friction_geoms is None else
@@ -166,7 +167,7 @@ class DomainRandomizer:
         self._terms: list[tuple] = []
         if c.com_mass_range is not None:
             (t1, t2, t3) = robot.com_range
-            cfg = SceneEntityCfg("robot", body_names=(robot.com_body,))
+            cfg = SceneEntityCfg("robot", body_names=(re.escape(robot.com_body),))
             alpha = (math.log(c.com_mass_range[0]) / 2, math.log(c.com_mass_range[1]) / 2)
             self._terms.append((dr.pseudo_inertia, cfg, dict(alpha_range=alpha, t1_range=t1, t2_range=t2, t3_range=t3)))
         if c.link_mass_range is not None:
@@ -202,6 +203,8 @@ class DomainRandomizer:
     # ------------------------------------------------------------------ once per env
     def startup(self, xi: torch.Tensor):
         c, sim, N, dev = self.cfg, self.env.sim, self.env.num_envs, self.env.device
+        if self.fixed_joint_offset and not self.eval_mode:
+            xi[:, self.layout.slices["joint_offset"]] = self._draw_joint_offsets(N)
         xi[:, self.layout.slices["friction"]] = 1.0 if self.eval_mode else torch.empty(N, 1, device=dev).uniform_(*c.friction_range)
         # ground (world body): lowest friction of the range, since MuJoCo takes the max of a pair
         sim.model.geom_friction[:, self.ground_geoms, 0] = c.friction_range[0] if not self.eval_mode else 1.0
@@ -230,12 +233,15 @@ class DomainRandomizer:
             sim.recompute_constants(RecomputeLevel.set_const)
 
     # ------------------------------------------------------------------ per episode
+    def _draw_joint_offsets(self, n: int) -> torch.Tensor:
+        return (2 * torch.rand(n, self.J, device=self.env.device) - 1) * self.joint_offset_half
+
     def reset_masked(self, xi: torch.Tensor, mask: torch.Tensor):
         """reset() of the worlds where mask is true (joint offsets only; TrackingSim.reset_masked checks the config)."""
-        if self.eval_mode:
+        if self.eval_mode or self.fixed_joint_offset:
             return
         sl = self.layout.slices["joint_offset"]
-        new = (2 * torch.rand(xi.shape[0], self.J, device=xi.device) - 1) * self.joint_offset_half
+        new = self._draw_joint_offsets(xi.shape[0])
         xi[:, sl] = torch.where(mask.unsqueeze(-1), new, xi[:, sl])
 
     def reset(self, xi: torch.Tensor, env_ids: torch.Tensor):
@@ -243,7 +249,8 @@ class DomainRandomizer:
             return
         c, sim, env, L = self.cfg, self.env.sim, self.env, self.layout
         n, dev = len(env_ids), env.device
-        xi[env_ids, L.slices["joint_offset"]] = (2 * torch.rand(n, self.J, device=dev) - 1) * self.joint_offset_half
+        if not self.fixed_joint_offset:
+            xi[env_ids, L.slices["joint_offset"]] = self._draw_joint_offsets(n)
         if c.solref_geoms is not None:
             tc = torch.empty(n, 1, device=dev).uniform_(*c.solref_timeconst)
             dr_ = torch.empty(n, 1, device=dev).uniform_(*c.solref_dampratio)

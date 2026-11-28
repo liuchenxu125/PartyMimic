@@ -38,8 +38,10 @@ dev = "cuda:0"
 _run_args = json.load(open(os.path.join(args.run_dir, "args.json"))) if os.path.exists(os.path.join(args.run_dir, "args.json")) else {}
 robot = get_robot(args.robot or _run_args.get("robot", "g1"))
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(_run_args.get("motion_dir") or robot.motion_dir, robot, kin, dev)  # the run's own motion set
-motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies)
+motion = MotionLib.from_dir(_run_args.get("motion_dir") or robot.motion_dir, robot, kin, dev,
+                            storage_device="cpu" if _run_args.get("motion_device") == "cpu" else None,
+                            supermimic=_run_args.get("control_profile") == "supermimic")
+motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
 check_pruned(_run_args, nets_only=True, what=args.run_dir)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
@@ -47,6 +49,8 @@ C = len(motion.names)
 
 def load_policy(ck):
     a_ = ck["args"]
+    if (a_.get("control_profile") == "supermimic") != motion.supermimic:
+        raise ValueError("All jointly evaluated checkpoints must use the run's control profile")
     widths = lambda key: tuple(int(x) for x in a_.get(key, "2048,1024,512,256").split(","))  # noqa: E731
     pi = Policy(mdp.obs_dim, motion.goal_dim(a_["goal_frames"]), robot.num_joints, hist=a_["hist"],
                 enc_hidden=widths("enc_hidden"), dec_hidden=widths("dec_hidden"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip

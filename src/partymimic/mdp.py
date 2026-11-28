@@ -124,8 +124,15 @@ class MDP:
         Rt = R.transpose(-1, -2)
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
+        if self.motion.supermimic:
+            # The original environment reports q + encoder_bias and its command
+            # has advanced to the first goal frame by the time it observes S.
+            q_rel = q + dq0 - self.default_q
+            f = torch.minimum(f + 1, self.motion.clip_end[self.motion.clip_id[f]])
+        else:
+            q_rel = q - self.default_q - dq0
         rel = mat_to_6d(mm3(Rt, self.motion.root_R[f]))
-        o = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel)
+        o = (q_rel, qd, mv3(Rt, w), g_b, a_prev, rel)
         if self.interface == "sparse5" or self.obs_err == "kp":
             o += (self.kp_err(R, q - dq0, f),)
         return torch.cat(o, -1)

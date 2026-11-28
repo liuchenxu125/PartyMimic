@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import importlib
 import re
-from dataclasses import dataclass
-from dataclasses import field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
+import mujoco
 import numpy as np
 from mjlab.entity import EntityCfg
 
@@ -75,6 +75,16 @@ class RobotSpec:
 
     def action_scale_list(self) -> list[float]:
         return [self.action_scale[n] for n in self.joint_names]
+
+    def with_com_body(self, name: str | None) -> RobotSpec:
+        """Select one physical body for the CoM offset, retaining its local offset ranges."""
+        if name is None or name == self.com_body:
+            return self
+        model = mujoco.MjModel.from_xml_path(self.mjcf_path)
+        idx = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
+        if idx <= 0 or model.body_mass[idx] <= 0:
+            raise ValueError(f"--com_body {name!r}: expected a body with positive mass in {self.name}'s MJCF")
+        return replace(self, com_body=name)
 
     @property
     def has_action_delay(self) -> bool:

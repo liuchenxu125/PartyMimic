@@ -30,3 +30,23 @@ cd data/casbot02_bones_cpu9_tracking_x1_yellow
 echo 'ab8d7a4bd8b438c3c4d088312da1795dcb174d52ed13c30c484d678fd3b52d9b  manifest.csv' | sha256sum -c -
 echo '48c2b415b9c3fc6a2af2def2cdf65949f90bfc99799a96a5d76049cd00a10899  supplements/YELLOW双键盘版_100hz.npz' | sha256sum -c -
 ```
+
+## SuperMimic 兼容训练
+
+训练沿用 PartyMimic 的世界模型和优化流程。兼容模式使用复现版的 10 帧观测历史、10 个未来参考帧，以及 NPZ 保存的关节和根节点速度。策略按复现版的布局和固定倍率处理输入。目标角使用默认关节角加缩放后的策略动作，MuJoCo 每 5 ms 求一次位置 PD 并施加逐关节力矩上限。动作时延为 0、5 或 10 ms，每个环境在回合开始时抽取一次。
+
+从零训练 12,000 轮，使用同一份 BONES + X1 + YELLOW 清单、4,096 个环境和 CPU 动作库：
+
+```bash
+bash scripts/train_casbot02_bones.sh --supermimic logs/casbot02_bones_x1_yellow_sm_12000 \
+  --iterations 12000
+```
+
+要关闭接触奖励，并把质心扰动从骨盆 `base_link` 移到躯干 `waist_yaw_link`，使用独立日志目录：
+
+```bash
+bash scripts/train_casbot02_bones.sh --supermimic logs/casbot02_sm_12000_contact0_torso \
+  --iterations 12000 --contact_reward 0 --com_body waist_yaw_link
+```
+
+省略 `--com_body` 时保留骨盆质心扰动。接触奖励开启时，当前 CASBOT02 默认中点为 6.48 cm。权重设为 0 会同时关闭接触匹配和支撑脚防滑两项奖励。续训使用同一控制模式和质心连杆生成的 `last.pt`。

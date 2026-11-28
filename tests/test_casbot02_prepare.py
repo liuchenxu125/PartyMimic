@@ -31,6 +31,33 @@ def prepare(src, out, *args):
                           capture_output=True, text=True)
 
 
+def test_supermimic_velocity_cache_selects_exact_npz_and_rejects_pose_changes(tmp_path):
+    arrays = full_clip()
+    recorded = tmp_path / "X1.npz"
+    np.savez(recorded, **arrays)
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text("name,frames,keep\nX1,2,1\n")
+    cache = tmp_path / "packed"
+    result = prepare(tmp_path, cache, "--manifest", str(manifest), "--packed", "--workers", "1")
+    assert result.returncode == 0, result.stderr
+
+    other = tmp_path / "overrides"
+    other.mkdir()
+    override = other / recorded.name
+    script = Path(__file__).resolve().parents[1] / "tools/data/prepare_casbot02_velocities.py"
+    command = [sys.executable, str(script), "--cache", str(cache), "--source", str(tmp_path),
+               "--clip", str(override), "--workers", "1"]
+    destination = cache / "supermimic_reference"
+    np.savez(override, **dict(arrays, joint_pos=arrays["joint_pos"] + 1))
+    failed = subprocess.run(command, capture_output=True, text=True)
+    assert failed.returncode != 0 and "differs from the frozen training cache" in failed.stderr
+    assert not destination.exists()
+    np.savez(override, **dict(arrays, joint_vel=arrays["joint_vel"] * 3))
+    subprocess.run(command, check=True)
+    expected = np.column_stack((arrays["body_lin_vel_w"][:, -1], arrays["body_ang_vel_w"][:, -1], arrays["joint_vel"] * 3))
+    np.testing.assert_array_equal(np.load(destination / "velocities.npy"), expected)
+
+
 def test_selected_full_npz_is_lossless_and_current_format_is_byte_identical(tmp_path):
     arrays = full_clip()
     fields = ("pos_w", "quat_w", "lin_vel_w", "ang_vel_w")

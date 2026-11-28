@@ -92,7 +92,7 @@ SPEC = RobotSpec(
     com_range=((-0.025, 0.025), (-0.05, 0.05), (-0.05, 0.05)),
     dr=DomainRandCfg(friction_geoms=r"(left|right)_foot_collision"),
     flat_foot_height=FLAT_FOOT_HEIGHT,
-    contact_height=FLAT_FOOT_HEIGHT + 0.010,  # G1mj's flat-sole clearance at the upstream reward midpoint
+    contact_height=FLAT_FOOT_HEIGHT,
     motion_dir=MOTION_DIR,
     motion_glob="*.npz",
     load_motion=partial(load_motion, joint_names=JOINT_NAMES),

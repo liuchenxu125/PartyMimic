@@ -11,10 +11,17 @@ export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-"$PWD/.cache/inductor"
 base=data/casbot02_bones_cpu9_tracking
 x1_cache=${base}_x1
 cache=${x1_cache}_yellow
-run=${1:-logs/casbot02_bones_cpu9_x1_yellow}
+profile=partymimic
+default_run=logs/casbot02_bones_cpu9_x1_yellow
+if [[ ${1:-} == --supermimic ]]; then
+    shift
+    profile=supermimic
+    default_run=${default_run}_supermimic
+fi
+run=${1:-$default_run}
 if (( $# )); then shift; fi
 usage() {
-    echo "Usage: bash scripts/train_casbot02_bones.sh [--prepare-only | new-run-directory [--iterations TOTAL] [--init last.pt | --resume last.pt]]" >&2
+    echo "Usage: bash scripts/train_casbot02_bones.sh [--supermimic] [--prepare-only | new-run-directory [--iterations TOTAL] [--contact_reward WEIGHT] [--com_body LINK] [--init last.pt | --resume last.pt]]" >&2
     exit 2
 }
 if [[ "$run" == --prepare-only ]]; then
@@ -27,6 +34,8 @@ weights_mode=
 while (( $# )); do
     case "$1" in
         --iterations) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || usage ;;
+        --contact_reward) [[ ${2:-} =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] || usage ;;
+        --com_body) [[ -n ${2:-} && $2 != -* ]] || usage ;;
         --init|--resume)
             [[ -z "$weights_mode" && -f ${2:-} ]] || usage
             weights_mode=$1 ;;
@@ -84,6 +93,14 @@ if [[ ! -f "$cache/motion_index.json" ]]; then
 fi
 check_digest "$training_digest" "$cache/manifest.csv" || { echo "Unexpected BONES + X1 + YELLOW manifest" >&2; exit 1; }
 check_digest "$yellow_digest" "$cache/supplements/$yellow_name" || { echo "Unexpected YELLOW reference in $cache" >&2; exit 1; }
+if [[ "$profile" == supermimic ]]; then
+    bones="$old_repo/data/npz/bones_seed_casbot02_3mm"
+    x1="$old_repo/data/npz/lafan1_casbot02_codex/X1_1000HZ.npz"
+    check_digest "$x1_digest" "$x1" || { echo "Unexpected X1 source: $x1" >&2; exit 1; }
+    "$PYTHON" tools/data/prepare_casbot02_velocities.py --cache "$cache" \
+        --source "${bones}_shared_npz" --source data/casbot02_bones_cpu9_shared_fallback --source "$bones" \
+        --clip "$x1" --clip "$cache/supplements/$yellow_name"
+fi
 exec 8>&-
 if [[ "$run" == --prepare-only ]]; then
     echo "Ready: $cache"
@@ -99,4 +116,4 @@ if [[ -e "$run/args.json" || -e "$run/stdout.log" ]]; then
 fi
 # Use the original CASBOT02 command-delay range. All other hyperparameters follow upstream.
 "$PYTHON" -u -m partymimic.train --robot casbot02 --motion_dir "$cache" --log_dir "$run" \
-    --motion_device cpu --act_lag 0,2 "${train_args[@]}" 2>&1 | tee "$run/stdout.log"
+    --motion_device cpu --act_lag 0,2 --control_profile "$profile" "${train_args[@]}" 2>&1 | tee "$run/stdout.log"

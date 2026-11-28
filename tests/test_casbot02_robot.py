@@ -56,7 +56,7 @@ def test_tracked_poses_and_mirror_match_mujoco():
 
 def test_calibrated_contact_reward_midpoint():
     assert get_robot("g1mj").contact_height == DEFAULT_CONTACT_HEIGHT == 0.045
-    np.testing.assert_allclose(SPEC.contact_height, 0.0748)
+    assert SPEC.contact_height == SPEC.flat_foot_height == 0.0648
     kin = Kinematics(SPEC, "cpu")
     p = np.zeros((2, 3))
     q = np.zeros((2, SPEC.num_joints))
@@ -68,8 +68,8 @@ def test_calibrated_contact_reward_midpoint():
     mdp.feet = ankle_indices(SPEC.tracked_bodies)
     f = torch.tensor([0])
     root = motion.root_p[f].clone()
-    # Both ankles are level. Set their world height to the independently calibrated midpoint.
-    root[:, 2] += 0.0748 - motion.bodies(f)[0][:, mdp.feet[0], 2]
+    # Both ankles are level. Set their world height to the flat-foot reward midpoint.
+    root[:, 2] += SPEC.contact_height - motion.bodies(f)[0][:, mdp.feet[0], 2]
     state = (root, motion.root_R[f], motion.root_v[f], motion.root_w[f], motion.q[f], motion.joint_velocity(f))
     action = torch.zeros_like(state[4])
     extra = mdp.reward(state, f, action, action, w_contact=1) - mdp.reward(state, f, action, action)

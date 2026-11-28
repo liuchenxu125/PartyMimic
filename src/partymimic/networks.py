@@ -96,6 +96,29 @@ class RunningNorm(nn.Module):
         return torch.sqrt(self.var + self.eps**2)
 
 
+class FixedTermScale(nn.Module):
+    """Fixed input multipliers from the SuperMimic CASBOT02 proprio policy."""
+
+    def __init__(self, widths, divisors, repeats=1):
+        super().__init__()
+        scale = torch.cat([torch.full((n,), 1.0 / divisor) for n, divisor in zip(widths, divisors, strict=True)])
+        self.register_buffer("scale", scale.repeat(repeats))
+
+    def update(self, x):
+        pass  # The collector updates adaptive normalizers; these scales are fixed.
+
+    def forward(self, x):
+        return x * self.scale
+
+
+SUPERMIMIC_OBS_WIDTHS = (27, 27, 3, 3, 27, 6)
+
+
+def supermimic_history(obs_hist: torch.Tensor) -> torch.Tensor:
+    """Pack raw chronological frames the way the original C++ controller writes obs_hist."""
+    return torch.cat([term.flatten(-2) for term in obs_hist.split(SUPERMIMIC_OBS_WIDTHS, dim=-1)], dim=-1)
+
+
 # bf16 autocast for MLP matmuls only (state integration, FK, rewards stay fp32)
 AMP_DTYPE: torch.dtype | None = None
 
@@ -313,9 +336,16 @@ class Policy(nn.Module):
     def __init__(self, obs_dim: int, goal_dim: int, act_dim: int, hist: int = 10, z_dim: int = 32,
                  enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
                  ref_enc: str = "mlp", goal_frames: int = 10, xattn_dim: int = 128, xattn_heads: int = 4,
-                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0):  # fmt: skip
+                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0, control_profile: str = "partymimic"):  # fmt: skip
         super().__init__()
         self.hist, self.obs_err = hist, obs_err
+        if control_profile not in ("partymimic", "supermimic"):
+            raise ValueError(f"unknown control profile: {control_profile}")
+        self.supermimic = control_profile == "supermimic"
+        if self.supermimic and ((obs_dim, goal_dim, act_dim, hist, goal_frames) != (93, 690, 27, 10, 10)
+                                or obs_err or kp_skip or kp_aux or ref_skip or ref_enc != "mlp"):
+            raise ValueError("SuperMimic requires the CASBOT02 10-frame proprio MLP with a default-pose action base")
+        activation = nn.SiLU if self.supermimic else nn.ELU
         base = obs_dim - obs_err
         self.ref_off = None
         if ref_skip is not None:
@@ -327,13 +357,20 @@ class Policy(nn.Module):
             z_dim = xattn_dim
             self.enc = XAttnEncoder(base, goal_dim // goal_frames, goal_frames, hist, xattn_dim, xattn_heads)
         else:
-            self.enc = mlp(goal_dim, list(enc_hidden), z_dim)
-        self.dec = mlp(z_dim + base * hist + obs_err, list(dec_hidden), act_dim)
+            self.enc = mlp(goal_dim, list(enc_hidden), z_dim, act=activation)
+        self.dec = mlp(z_dim + base * hist + obs_err, list(dec_hidden), act_dim, act=activation)
         with torch.no_grad():
-            self.dec[-1].weight.mul_(0.01)
+            if self.supermimic:
+                nn.init.orthogonal_(self.dec[-1].weight, gain=0.01)
+            else:
+                self.dec[-1].weight.mul_(0.01)
             self.dec[-1].bias.zero_()
-        self.obs_norm = RunningNorm(obs_dim)
-        self.goal_norm = RunningNorm(goal_dim)
+        if self.supermimic:
+            self.obs_norm = FixedTermScale([n * hist for n in SUPERMIMIC_OBS_WIDTHS], (1, 5, 2, 1, 1, 1))
+            self.goal_norm = FixedTermScale((27, 27, 3, 6, 3, 3), (1, 5, 1, 1, 1, 2), repeats=goal_frames)
+        else:
+            self.obs_norm = RunningNorm(obs_dim)
+            self.goal_norm = RunningNorm(goal_dim)
         self.kp2q = None
         if kp_skip is not None:
             self.kp2q = FrozenMLP(goal_dim, list(kp_skip[1]), act_dim)
@@ -343,6 +380,8 @@ class Policy(nn.Module):
     def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         """obs_hist: (B, hist, obs_dim) noisy observations, newest last. ``z`` (optional) is
         ``encode(goal)`` computed beforehand."""
+        if self.supermimic:
+            return self.supermimic_action(supermimic_history(obs_hist), goal, z)
         o_n = self.obs_norm(obs_hist)
         o = o_n.flatten(-2)
         if self.obs_err:
@@ -359,6 +398,12 @@ class Policy(nn.Module):
         if self.kp2q is not None:
             a = a + self.kp2q(goal) / self.kp_alpha
         return a
+
+    def supermimic_action(self, packed_obs: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None):
+        """The original rl_controller ABI: term-major observations, raw heading goal, default-pose action."""
+        if z is None:
+            z = self.encode(goal)
+        return run_mlp(self.dec, torch.cat((z, self.obs_norm(packed_obs)), dim=-1))
 
     def latent(self, obs_hist: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
         """The reference latent the decoder gets (``encode(goal)``, or the cross-attention output on obs_hist)."""
@@ -410,6 +455,14 @@ def check_pruned(a_: dict, nets_only: bool = False, what: str = "this run") -> N
 def policy_kwargs(a_: dict, robot) -> dict:
     """Policy keyword arguments of a run with the training arguments ``a_``."""
     check_pruned(a_, nets_only=True)
+    profile = a_.get("control_profile", "partymimic")
+    if profile not in ("partymimic", "supermimic"):
+        raise ValueError(f"unknown control profile: {profile}")
+    if profile == "supermimic":
+        if (robot.name != "casbot02" or a_.get("interface", "joint") != "joint" or a_.get("obs_err", "none") != "none"
+                or a_.get("pi_ref_skip") or a_.get("ref_enc", "mlp") != "mlp" or a_.get("kp_skip") or a_.get("kp_aux")):
+            raise ValueError("SuperMimic requires CASBOT02, the joint proprio MLP and no action skip")
+        return {"control_profile": "supermimic", "goal_frames": a_.get("goal_frames", 10)}
     kw = {"ref_skip": policy_ref_skip(a_, robot)}
     if a_.get("ref_enc", "mlp") != "mlp":
         kw.update(ref_enc=a_["ref_enc"], goal_frames=a_["goal_frames"], xattn_dim=a_.get("xattn_dim", 128),

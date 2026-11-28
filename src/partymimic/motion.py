@@ -62,6 +62,8 @@ def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
 
 
 class MotionLib:
+    supermimic = False
+
     def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays]):
         self.device = device
         self.names = [os.path.splitext(os.path.basename(f))[0] for f in files]
@@ -205,12 +207,26 @@ class MotionLib:
         return assign()
 
     @staticmethod
-    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, *, storage_device: str | None = None) -> MotionLib:
+    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str, *, storage_device: str | None = None,
+                 supermimic: bool = False) -> MotionLib:
         """Load a clip, a clip directory or a packed library, optionally in CUDA-mapped host memory."""
         mapped = storage_device == "cpu" and torch.device(device).type == "cuda"
         load_device = "cpu" if mapped else device
         load_kin = Kinematics(robot, "cpu") if mapped else kin
-        if Path(path).is_file():
+        directory = Path(path)
+        if supermimic and robot.name != "casbot02":
+            raise ValueError("The SuperMimic deployment interface requires CASBOT02")
+        if (directory / "motion_index.json").is_file():
+            lib = MotionLib._from_packed(directory, robot, load_kin, load_device,
+                                         materialize_qd=mapped, supermimic=supermimic)
+            if supermimic:
+                lib._enable_supermimic(robot)
+        elif supermimic:
+            files = [directory] if directory.is_file() else sorted(directory.glob("*.npz"))
+            if not files:
+                raise FileNotFoundError(f"No CASBOT02 SuperMimic NPZ references in {path}")
+            lib = MotionLib.from_supermimic_files(files, robot, load_kin, load_device)
+        elif directory.is_file():
             if Path(path).match(robot.motion_glob):
                 loader = robot.load_motion
             elif Path(path).suffix == ".npz":
@@ -218,8 +234,6 @@ class MotionLib:
             else:
                 raise ValueError(f"{path}: expected a {robot.motion_glob} or *.npz motion for {robot.name}")
             lib = MotionLib([str(path)], load_kin, load_device, loader)
-        elif (Path(path) / "motion_index.json").is_file():
-            lib = MotionLib._from_packed(Path(path), robot, load_kin, load_device, materialize_qd=mapped)
         else:
             files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
             loader = robot.load_motion
@@ -231,6 +245,38 @@ class MotionLib:
             lib = MotionLib(files, load_kin, load_device, loader)
         if mapped:
             lib._map_to_cuda(kin, device)
+        return lib
+
+    def _enable_supermimic(self, robot):
+        self.supermimic = True
+        self.default_q = torch.tensor(robot.default_joint_pos_list(), dtype=torch.float32, device=self.device)
+
+    @classmethod
+    def from_supermimic_files(cls, files, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
+        """Load native-rate CASBOT02 references with their recorded velocities in the given clip order."""
+        from .casbot02.motion_io import load_reference
+
+        if robot.name != "casbot02":
+            raise ValueError("The SuperMimic deployment interface requires CASBOT02")
+        files = [Path(file) for file in files]
+        if not files:
+            raise ValueError("The SuperMimic library needs at least one NPZ clip")
+        lib = cls.__new__(cls)
+        lib.device = device
+        lib.names = [path.stem for path in files]
+        clips = []
+        for path in files:
+            p, quat, v, w, q, qd, fps = load_reference(path, robot.joint_names)
+            if fps != 1.0 / CONTROL_DT:
+                raise ValueError(f"{path}: SuperMimic requires 50 Hz stored positions and velocities, got {fps} Hz")
+            clips.append(tuple(torch.as_tensor(x, dtype=torch.float32) for x in (p, quat, v, w, q, qd)))
+        lib._set_lengths([len(clip[0]) for clip in clips])
+        lib.root_p, quat, lib.root_v, lib.root_w, lib.q, lib._qd = (
+            torch.cat(parts).to(device) for parts in zip(*clips)
+        )
+        lib.root_R = quat_to_mat(quat)
+        lib._enable_supermimic(robot)
+        lib._finish_loading(kin)
         return lib
 
     _host_storage: dict[str, MappedHost] | None = None
@@ -255,13 +301,17 @@ class MotionLib:
         for name in tuple(vars(self)):
             value = getattr(self, name)
             if isinstance(value, torch.Tensor):
-                setattr(self, name, self._host_tensor(name, value))
+                if name == "default_q":
+                    self.default_q = value.to(device)  # constant used on every goal query
+                else:
+                    setattr(self, name, self._host_tensor(name, value))
         self.root_gz = self.root_R[:, 2, 2]
         print(f"MotionLib: {self.mapped_host_bytes:,} bytes in mapped pinned CPU RAM "
               f"({len(self._host_storage)} CUDA-verified host allocations); CUDA reads frames on demand", flush=True)
 
     @classmethod
-    def _from_packed(cls, path: Path, robot: RobotSpec, kin: Kinematics, device: str, *, materialize_qd=False) -> MotionLib:
+    def _from_packed(cls, path: Path, robot: RobotSpec, kin: Kinematics, device: str, *, materialize_qd=False,
+                     supermimic=False) -> MotionLib:
         """Load tools/data/prepare_casbot02.py --packed without opening an NPZ per clip."""
         info = json.loads((path / "motion_index.json").read_text())
         if (info["format"] != "casbot02-50hz-v1" or info["robot"] != robot.name
@@ -278,6 +328,16 @@ class MotionLib:
         if (not selected or min(lengths) < 2 or len(selected) != info["clip_count"] or total != info["frame_count"]
                 or raw.dtype != np.float32 or raw.shape != (total, 7 + robot.num_joints)):
             raise ValueError(f"{path}: inconsistent packed frame/clip dimensions")
+        saved_vel = None
+        if supermimic:
+            directory = path / "supermimic_reference"
+            metadata = json.loads((directory / "index.json").read_text())
+            if (metadata.get("format") != "casbot02-supermimic-vel-v1"
+                    or any(metadata.get(k) != info[k] for k in ("manifest_sha256", "joint_names", "frame_count"))):
+                raise ValueError(f"{directory}: SuperMimic velocities do not match the selected motion library")
+            saved_vel = np.load(directory / "velocities.npy", mmap_mode="r", allow_pickle=False)
+            if saved_vel.dtype != np.float32 or saved_vel.shape != (total, 6 + robot.num_joints):
+                raise ValueError(f"{directory}: invalid SuperMimic velocity array dimensions or dtype")
         lib = cls.__new__(cls)
         lib.device = device
         lib.names = [name for name, _ in selected]
@@ -288,7 +348,8 @@ class MotionLib:
         lib.q = torch.empty((total, robot.num_joints), dtype=torch.float32, device=device)
         # A full second joint array costs 4.6 GiB for the historical CASBOT02 library.
         # Derivatives at sampled frames use the same finite differences as the native-rate loader.
-        lazy_qd = not materialize_qd and total > LAZY_FK_FRAMES and os.environ.get("PM_LAZY_FK", "1") == "1"
+        lazy_qd = (saved_vel is None and not materialize_qd and total > LAZY_FK_FRAMES
+                   and os.environ.get("PM_LAZY_FK", "1") == "1")
         lib._qd = None if lazy_qd else torch.empty_like(lib.q)
         # Batch full clips, preserving central differences and one-sided endpoints on each clip.
         bounds = np.concatenate(([0], np.cumsum(lengths)))
@@ -298,12 +359,17 @@ class MotionLib:
             s, e = bounds[c], bounds[c_end]
             data = torch.from_numpy(np.array(raw[s:e], copy=True))
             p, R, q = data[:, :3], quat_to_mat(data[:, 3:7]), data[:, 7:]
+            lib.root_p[s:e], lib.root_R[s:e], lib.q[s:e] = p, R, q
+            if saved_vel is not None:
+                vel = torch.from_numpy(np.array(saved_vel[s:e], copy=True))
+                lib.root_v[s:e], lib.root_w[s:e], lib._qd[s:e] = vel[:, :3], vel[:, 3:6], vel[:, 6:]
+                c = c_end
+                continue
             idx = torch.arange(e - s)
             prev, nxt = idx - 1, idx + 1
             starts, ends = bounds[c:c_end] - s, bounds[c + 1:c_end + 1] - s - 1
             prev[starts], nxt[ends] = idx[starts], idx[ends]
             dt = ((nxt - prev).float() * CONTROL_DT).unsqueeze(-1)
-            lib.root_p[s:e], lib.root_R[s:e], lib.q[s:e] = p, R, q
             lib.root_v[s:e] = (p[nxt] - p[prev]) / dt
             if lib._qd is not None:
                 lib._qd[s:e] = (q[nxt] - q[prev]) / dt
@@ -377,6 +443,8 @@ class MotionLib:
     kp: list[int] | None = None  # sparse5 / --obs_err kp: tracked-body indices of the keypoints (sparse5_bodies)
 
     def set_interface(self, interface: str, tracked: tuple[str, ...], obs_err: str = "none") -> None:
+        if self.supermimic and (interface != "joint" or obs_err != "none"):
+            raise ValueError("The CASBOT02 SuperMimic actor requires joint goals and the six standard proprioception terms")
         assert interface in INTERFACES, interface
         assert obs_err in OBS_ERRS and (obs_err == "none" or interface == "joint"), (interface, obs_err)
         self.interface, self.obs_err = interface, obs_err
@@ -404,7 +472,10 @@ class MotionLib:
     def goal(self, f: torch.Tensor, K: int) -> torch.Tensor:
         """Goal features from the reference only: K future frames relative to the current reference frame."""
         fut = self.future_frames(f, K)  # (B,K)
-        H = yaw_mat(self.root_R[f])  # (B,3,3)
+        # The legacy controller starts playback at start_frame+1 and anchors the
+        # whole feature window to the first frame shown to the policy.
+        anchor = fut[:, 0] if self.supermimic else f
+        H = yaw_mat(self.root_R[anchor])  # (B,3,3)
         Ht = H.transpose(-1, -2).unsqueeze(1)
         if self.interface == "sparse5":
             Hk = Ht.unsqueeze(2)
@@ -412,8 +483,12 @@ class MotionLib:
             r = mat_to_6d(mm3(Hk, self.kp_R[fut]))  # (B,K,6,6)
             feats = torch.cat((p[:, :, 0], r[:, :, 0], r[:, :, 1], torch.cat((p[:, :, 2:], r[:, :, 2:]), -1).flatten(-2)), -1)
             return feats.reshape(f.shape[0], -1)
-        dp = mv3(Ht, self.root_p[fut] - self.root_p[f].unsqueeze(1))
+        dp = mv3(Ht, self.root_p[fut] - self.root_p[anchor].unsqueeze(1))
         rot = mat_to_6d(mm3(Ht, self.root_R[fut]))
+        if self.supermimic:
+            feats = torch.cat((self.q[fut] - self.default_q, self.joint_velocity(fut), dp, rot,
+                               self.root_v_local[fut], self.root_w_local[fut]), -1)
+            return feats.reshape(f.shape[0], -1)
         feats = torch.cat(
             (dp, rot, self.root_v_local[fut], self.root_w_local[fut], self.q[fut], self.joint_velocity(fut) * 0.1), -1
         )  # (B,K,15+2J)

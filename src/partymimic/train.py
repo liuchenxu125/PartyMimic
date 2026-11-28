@@ -17,6 +17,9 @@ ON = argparse.BooleanOptionalAction
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--robot", type=str, default="g1mj", help="robot package under partymimic/ (g1mj, rp1, g1, casbot02)")
+parser.add_argument("--com_body", help="MJCF body whose center of mass is randomized (default: robot's configured body)")
+parser.add_argument("--control_profile", choices=("partymimic", "supermimic"), default="partymimic",
+                    help="supermimic: train CASBOT02 for the reproduced SuperMimic rl_controller")
 parser.add_argument("--motion_dir", "--motion", help="reference clip, motion directory or packed library")
 parser.add_argument("--motion_device", choices=("cuda", "cpu"), default="cuda",
                     help="physical storage of the reference motion library (simulation and learning stay on CUDA)")
@@ -66,9 +69,10 @@ parser.add_argument("--kp_aux", type=float, default=None,
                          "predicting the goal frames' joint positions (rad, mean squared error)")
 parser.add_argument("--gamma", type=float, default=0.99)
 parser.add_argument("--lam", type=float, default=0.95)
-parser.add_argument("--action_noise", type=float, default=0.0)
-parser.add_argument("--act_lag", type=str, default="1,4",
-                    help="min,max command lag in physics substeps (5 ms), drawn per control step and env in training "
+parser.add_argument("--action_noise", type=float, default=None, help="collection noise std (PartyMimic 0, SuperMimic 0.1)")
+parser.add_argument("--act_lag", type=str, default=None,
+                    help="min,max command lag in physics substeps (5 ms), drawn per control step for PartyMimic "
+                         "(default 1,4) or per episode for SuperMimic (default 0,2) "
                          "(0,0 = off); without it the policy amplifies the latency of a topic-based deployment stack")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 # ---- reward and resets ----
@@ -140,7 +144,7 @@ parser.add_argument("--wm_only_iters", type=int, default=0, help="world-model-on
 # ---- policy ----
 parser.add_argument("--enc_hidden", type=str, default="2048,1024,512,256", help="motion-encoder MLP widths")
 parser.add_argument("--dec_hidden", type=str, default="2048,1024,512,256", help="shared-decoder MLP widths")
-parser.add_argument("--pi_ref_skip", action=ON, default=True,
+parser.add_argument("--pi_ref_skip", action=ON, default=None,
                     help="reference-action skip connection, a = (q_ref(f+1) - q0) / alpha + network output")
 parser.add_argument("--pi_batch", type=int, default=2048)
 parser.add_argument("--pi_opt", type=str, default="muon", choices=["adam", "muon"],
@@ -193,6 +197,16 @@ parser.add_argument("--terrain_soft", type=float, default=0.0,
                     help="edge width (m) of the boxes in the height scan (sigmoid edges: gradients of the scan in x, y "
                          "and heading through the world model); 0: hard edges. Contacts and rewards use the hard boxes")
 args = parser.parse_args()
+supermimic = args.control_profile == "supermimic"
+if args.pi_ref_skip is None:
+    args.pi_ref_skip = not supermimic
+if args.action_noise is None:
+    args.action_noise = 0.1 if supermimic else 0.0
+if args.act_lag is None:
+    args.act_lag = "0,2" if supermimic else "1,4"
+if supermimic and (args.robot != "casbot02" or args.interface != "joint" or args.obs_err != "none"
+                   or (args.hist, args.goal_frames) != (10, 10) or args.pi_ref_skip or args.ref_enc != "mlp"):
+    parser.error("SuperMimic rl_controller requires CASBOT02, joint, 10 history/goal frames, MLP and no reference skip or keypoint errors")
 if args.motion_device == "cpu" and args.pipeline:
     parser.error("CPU motion storage requires a single GPU; --pipeline makes a device copy of the library")
 if args.kp_skip is None:
@@ -231,10 +245,19 @@ torch.manual_seed(args.seed)
 networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
 dev = "cuda:0"
 ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
+robot = get_robot(args.robot).with_com_body(args.com_body)
+args.com_body = robot.com_body
+if args.resume:
+    # Check the saved dynamics before replacing args.json or loading the motion bank. Map tensor metadata only.
+    saved = torch.load(args.resume, map_location="meta", mmap=True, weights_only=False)["args"]
+    saved_body = saved.get("com_body") or get_robot(saved.get("robot", args.robot)).com_body
+    if saved_body != args.com_body:
+        parser.error(f"--resume {args.resume}: checkpoint used --com_body {saved_body}, "
+                     f"this run selected {args.com_body}. Pass --com_body {saved_body} to resume.")
 os.makedirs(args.log_dir, exist_ok=True)
-json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
+with open(os.path.join(args.log_dir, "args.json"), "w") as f:
+    json.dump(vars(args), f, indent=2)
 
-robot = get_robot(args.robot)
 if args.wrist_payload > 0:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
                                                               payload_p0=args.payload_p0))
@@ -250,7 +273,7 @@ if args.terrain:
 
         print("terrain_infer:", json.dumps(build_terrain(directory, args.robot)), flush=True)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev,
-                            storage_device="cpu" if args.motion_device == "cpu" else None)
+                            storage_device="cpu" if args.motion_device == "cpu" else None, supermimic=supermimic)
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
 if args.terrain:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
@@ -363,12 +386,20 @@ def load_opt_states(ck: dict):
                 g["lr"] = lr0
 
 
+def check_control_profile(ck):
+    saved = ck["args"].get("control_profile", "partymimic")
+    if saved != args.control_profile:
+        raise ValueError(f"Checkpoint control_profile={saved}, this run uses {args.control_profile}. "
+                         "Start a new run when changing the actor interface.")
+
+
 INIT_BINS = None  # --resume: reset-sampler statistics, copied into the simulator once it exists
 RESUME_CTRL = None  # --resume: the control state of last.pt, applied once the objects exist
 if args.resume:
     # needs the full training state: last.pt. "pi" is the Polyak average with --pi_ema (what evaluation uses), so the
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
+    check_control_profile(ck)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
@@ -391,6 +422,7 @@ if args.resume:
     del ck
 elif args.init:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
+    check_control_profile(ck)
     assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.init)
     try:
@@ -406,7 +438,6 @@ elif args.init:
         pi_avg.n_averaged.fill_(1)
     print(f"--init: weights of {args.init} (it {ck['iteration']})", flush=True)
     del ck
-
 
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
 ERR_FLOOR = torch.cat((torch.full((3,), 3e-3), torch.full((3,), 5e-3), torch.full((3,), 2e-2), torch.full((3,), 5e-2),
@@ -928,7 +959,9 @@ def _collect_core():
     pi.obs_norm.update(o)
     pi.goal_norm.update(g)
     a = pi(oh_new, g)
-    a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
+    a = a + args.action_noise * torch.randn_like(a)
+    if not supermimic:
+        a = a.clamp(-20, 20)
     out = env.step_core(a)
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])

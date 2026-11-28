@@ -21,12 +21,14 @@ import sys
 import time
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--robot", type=str, default="g1", help="robot package under partymimic/ (g1)")
+parser.add_argument("--robot", help="robot package; defaults to the checkpoint or run's robot (otherwise g1)")
+parser.add_argument("--com_body", help="override the MJCF body used for the CoM offset during randomized evaluation")
 parser.add_argument("--run_dir", type=str, required=True)
 parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
 parser.add_argument("--record", type=str, default=None, help="save trajectories (npz) for rendering")
-parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
+parser.add_argument("--motion_dir", "--motion", help="reference clip, motion directory or packed library")
+parser.add_argument("--motion_device", choices=("cuda", "cpu"), help="physical reference storage, defaults to the checkpoint setting")
 parser.add_argument("--every", type=int, default=1, help="evaluate every n-th checkpoint")
 parser.add_argument("--dr_from", type=str, default=None, help="evaluate under this robot's training randomization ('self': own)")
 parser.add_argument("--dr_parts", type=str, default="all", choices=["all", "dynamics", "sensing"],
@@ -35,6 +37,8 @@ parser.add_argument("--repeats", type=int, default=1, help="rollouts per clip")
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--out", type=str, default=None, help="with --ckpt: write the full result (per-clip values too) here")
 args = parser.parse_args()
+if args.com_body is not None and not args.dr_from:
+    parser.error("--com_body requires --dr_from to enable simulator randomization")
 
 import dataclasses
 import re
@@ -61,16 +65,18 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
     if parts == "dynamics":
         return dataclasses.replace(transfer_dr(target, source), sensing=target.sensing)
     if target.name == source.name:
-        return target
+        return dataclasses.replace(target, dr=source.dr, sensing=source.sensing,
+                                   com_body=source.com_body, com_range=source.com_range)
     src_acts = source.robot_cfg().articulation.actuators
     tgt_acts = target.robot_cfg().articulation.actuators
     joints = lambda act, names: {n for n in names if any(re.fullmatch(p, n) for p in act.target_names_expr)}  # noqa: E731
     entries = [(set().union(*(joints(src_acts[i], source.joint_names) for i in ids)), kp, kd) for ids, kp, kd in source.dr.pd_gain_scale]
     groups: dict[int, list[int]] = {}
-    for i, act in enumerate(tgt_acts):
-        tj = joints(act, target.joint_names)
-        best = max(range(len(entries)), key=lambda e: len(tj & entries[e][0]))
-        groups.setdefault(best, []).append(i)
+    if entries:
+        for i, act in enumerate(tgt_acts):
+            tj = joints(act, target.joint_names)
+            best = max(range(len(entries)), key=lambda e: len(tj & entries[e][0]))
+            groups.setdefault(best, []).append(i)
     pd = tuple((tuple(ids), entries[e][1], entries[e][2]) for e, ids in sorted(groups.items()))
     dr = dataclasses.replace(source.dr, pd_gain_scale=pd)
     return dataclasses.replace(target, dr=dr, sensing=source.sensing, com_range=source.com_range)
@@ -79,14 +85,28 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.manual_seed(args.seed)
 dev = "cuda:0"
-robot = get_robot(args.robot)
+checkpoint = torch.load(args.ckpt, map_location="cpu") if args.ckpt else None
+if checkpoint is not None:
+    _run_args = checkpoint["args"]
+else:
+    _args_json = os.path.join(args.run_dir, "args.json")
+    _run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+run_robot = _run_args.get("robot", "g1")
+robot = get_robot(args.robot or run_robot)
 if args.dr_from:
+    if robot.name == run_robot:
+        robot = robot.with_com_body(_run_args.get("com_body"))
+        if _run_args.get("wrist_payload", 0) > 0:
+            robot = dataclasses.replace(robot, dr=dataclasses.replace(
+                robot.dr, wrist_payload=_run_args["wrist_payload"], payload_p0=_run_args.get("payload_p0", robot.dr.payload_p0)))
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
-    print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
+    robot = robot.with_com_body(args.com_body)
+    print("com_body:", robot.com_body, "pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
-_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
-_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+storage = args.motion_device or _run_args.get("motion_device", "cuda")
+motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev,
+                            storage_device="cpu" if storage == "cpu" else None,
+                            supermimic=_run_args.get("control_profile") == "supermimic")
 motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
 terrain.enabled = bool(_run_args.get("terrain"))
 if terrain.enabled:
@@ -100,6 +120,8 @@ clip_of = torch.arange(N, device=dev) % C
 @torch.no_grad()
 def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     a_ = ck["args"]
+    if (a_.get("control_profile") == "supermimic") != motion.supermimic:
+        raise ValueError("Checkpoint and evaluation motion library use different control profiles")
     K, Hh = a_["goal_frames"], a_["hist"]
     assert a_.get("interface", "joint") == motion.interface, "checkpoint and the run's args.json differ in --interface"
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
@@ -149,17 +171,22 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
                                       .mean(0).round(decimals=3).tolist())),
     }
     if record:
+        # Include the state reached by the last control step, even for a single clip that falls early.
+        S = env.state()
+        traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
+        traj["q"].append(S[4].cpu()), traj["f"].append(torch.minimum(traj["f"][-1] + 1, clip_end.cpu()))
+        traj["alive"].append((~env.done_eval).cpu())
         np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
-                            clip_start=motion.clip_start.cpu().numpy(), clip_len=motion.clip_len.cpu().numpy())  # fmt: skip
+                            clip_start=motion.clip_start.cpu().numpy(), clip_len=motion.clip_len.cpu().numpy(),
+                            failed=env.failed_eval.cpu().numpy())  # fmt: skip
     return res
 
 
 sim_cfg = make_sim(robot)
 env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None)
-if args.ckpt:
-    ck = torch.load(args.ckpt, map_location=dev)
-    res = evaluate(env, ck, args.record)
+if checkpoint is not None:
+    res = evaluate(env, checkpoint, args.record)
     print(json.dumps({k: v for k, v in res.items() if not k.startswith("per_clip")}, indent=1))
     if args.out:
         json.dump(res, open(args.out, "w"), indent=1)
